@@ -2893,6 +2893,33 @@ pub(crate) fn encode_sequence(
             );
             let cover = still.add_coded_item(sw.entry_type, Vec::new(), props);
             still.set_primary(cover);
+            // The cover of a sequence with an alpha track is the first
+            // frame with its alpha: an alpha auxiliary item holding
+            // the first alpha sample (a copy: an item's data cannot
+            // alias a second track's sample here), so a reader that
+            // shows the cover and one that shows the track's first
+            // frame show the same picture.
+            if let Some(alpha) = &sw.alpha
+                && let Some(first) = alpha.samples.first()
+            {
+                let mut props: Vec<(Property, bool)> = vec![
+                    (alpha.config.clone(), true),
+                    (
+                        Property::Ispe(Ispe {
+                            width: alpha.width as u32,
+                            height: alpha.height as u32,
+                        }),
+                        false,
+                    ),
+                ];
+                props.extend(
+                    alpha
+                        .entry_properties
+                        .iter()
+                        .map(|p| (p.clone(), matches!(p, Property::Clap(_)))),
+                );
+                still.add_alpha(cover, alpha.entry_type, first.data.clone(), props, false);
+            }
             sw.still = Some(still);
             sw.cover_sample = Some(0);
         }
