@@ -117,11 +117,22 @@ fn every_corpus_primary_remuxes_to_the_same_image() {
         let now = check(&dst, MiafProfile::Miaf)
             .map(|r| r.is_conformant())
             .unwrap_or(false);
-        assert_eq!(
-            now,
-            dst.file_type.has_brand(b"miaf"),
-            "{name}: miaf brand truth"
+        // … and only when it does not change the pictures: an item
+        // without an `nclx` from a file that is not MIAF is shown with
+        // its bitstream's colour description, which the brand would
+        // replace by the MIAF 7.3.6.4 default (the colour assertion
+        // above is what holds the two files to one description).
+        let claims = dst.file_type.has_brand(b"miaf");
+        assert!(
+            !claims || now,
+            "{name}: miaf claimed by a non-conformant file"
         );
+        if now && !claims {
+            assert!(
+                !src.file_type.has_brand(b"miaf"),
+                "{name}: a MIAF source re-muxed without its brand"
+            );
+        }
         if was {
             assert!(now, "{name}: the re-mux lost MIAF conformance");
         }

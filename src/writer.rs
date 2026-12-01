@@ -143,6 +143,13 @@ pub struct HeifWriter {
     /// Protected items: `(item id, the payload of the item's `sinf`
     /// protection scheme information box)`.
     protections: Vec<(u32, Vec<u8>)>,
+    /// A coded image item without an `nclx` colour property was
+    /// imported from a file that does not declare `miaf`: its colour
+    /// is what its bitstream says (ISO/IEC 14496-12 §12.1.5.1).
+    /// Declaring `miaf` would give it the MIAF §7.3.6.4 default
+    /// instead — another range for an HEVC / AVC picture without the
+    /// range flag — so the auto-selected brands leave `miaf` out.
+    bitstream_coloured_import: bool,
 }
 
 impl HeifWriter {
@@ -1238,11 +1245,37 @@ impl HeifWriter {
                     Err(_) => ItemBody::Coded(file.item_data_owned(src)?),
                 },
             };
-            let properties = meta
+            let mut properties = meta
                 .properties_of(src)
                 .into_iter()
                 .map(|(_, raw, essential)| Ok((Property::parse(raw)?, essential)))
                 .collect::<Result<Vec<_>>>()?;
+            // A coded image without an `nclx` colour property is shown
+            // by what its file is (see `UnsignalledColour`); the file
+            // written here may be another kind.
+            if matches!(body, ItemBody::Coded(_) | ItemBody::CodedExtents(_))
+                && info.is_image()
+                && !properties
+                    .iter()
+                    .any(|(p, _)| matches!(p, Property::Colr(crate::props::Colr::Nclx { .. })))
+            {
+                if !file.file_type.has_brand(&BRAND_MIAF) {
+                    // Its bitstream's description stands; `miaf` would
+                    // replace it.
+                    self.bitstream_coloured_import = true;
+                } else if !properties
+                    .iter()
+                    .any(|(p, _)| matches!(p, Property::Colr(_)))
+                {
+                    // In a MIAF file the item has the default property
+                    // of MIAF §7.3.6.4: written out, it holds whether
+                    // or not the new file can declare `miaf`. (Next to
+                    // an ICC profile the pair would need the other
+                    // form, HEIF §6.5.5; such an item is left as it
+                    // is.)
+                    properties.insert(0, (Property::Colr(crate::props::Colr::MIAF_DEFAULT), false));
+                }
+            }
             let new_id = self.alloc_id();
             self.items.push(WriterItem {
                 id: new_id,
@@ -1466,6 +1499,12 @@ impl HeifWriter {
     fn final_brands(&self, probe: impl Fn(&[u8]) -> Vec<u8>) -> (FourCc, Vec<FourCc>) {
         let (major, mut compat) = self.selected_brands();
         if self.major_brand.is_some() && self.compatible_brands.is_some() {
+            return (major, compat);
+        }
+        if self.bitstream_coloured_import {
+            // The brand would change what the imported pictures look
+            // like (see the field).
+            compat.retain(|b| b != &BRAND_MIAF);
             return (major, compat);
         }
         let candidates = self

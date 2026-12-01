@@ -106,7 +106,8 @@ mod stream_params;
 
 pub use api::{
     ColorInfo, ColorRange, DecodeOptions, Frame, HeifImage, ImageInfo, Metadata, Palette,
-    PartialDecode, PixelFormat, RgbImage, RgbaImage, SkippedEntry, info, info_of, probe,
+    PartialDecode, PixelFormat, RgbImage, RgbaImage, SkippedEntry, UnsignalledColour, info,
+    info_of, probe,
 };
 pub use av1c::Av1Config;
 pub use avcc::AvcConfig;

@@ -86,6 +86,7 @@ pub struct ItemDecoder<'r> {
     decryptor: Option<&'r dyn crate::cenc::BlockCipher>,
     cenc_reading: crate::cenc::CencReading,
     tile_pictures: Option<&'r TilePictures>,
+    unsignalled_colour: crate::api::UnsignalledColour,
 }
 
 /// The decoded pictures HEVC tile items (`hvt1`, HEIF B.2.5) are cut
@@ -151,6 +152,7 @@ impl<'r> ItemDecoder<'r> {
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
+            unsignalled_colour: crate::api::UnsignalledColour::Standard,
         }
     }
 
@@ -167,6 +169,7 @@ impl<'r> ItemDecoder<'r> {
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
+            unsignalled_colour: crate::api::UnsignalledColour::Standard,
         }
     }
 
@@ -263,6 +266,94 @@ impl<'r> ItemDecoder<'r> {
             dec.set_execution_context(&ExecutionContext::with_threads(self.threads));
         }
         Ok(dec)
+    }
+
+    /// Select the colour description of a coded image without an `nclx`
+    /// colour property (see
+    /// [`UnsignalledColour`](crate::api::UnsignalledColour)).
+    pub fn with_unsignalled_colour(mut self, policy: crate::api::UnsignalledColour) -> Self {
+        self.unsignalled_colour = policy;
+        self
+    }
+
+    /// The colour description `node`'s output image is shown with and
+    /// whether the file states it: the item's `nclx` colour property,
+    /// else — by the [`UnsignalledColour`](crate::api::UnsignalledColour)
+    /// policy — what the bitstream of its first coded picture signals
+    /// (read from the decoder configuration; no picture is decoded) or
+    /// the MIAF 7.3.6.4 default.
+    pub fn colour_of<D: AsRef<[u8]>>(&self, file: &HeifFile<D>, node: &ImageNode) -> (Colr, bool) {
+        use crate::api::UnsignalledColour as U;
+        if let Some(c) = node.properties.nclx() {
+            return (c.clone(), true);
+        }
+        // A derived image without the property is made of its inputs'
+        // samples (MIAF §7.3.11.4 holds a grid and its tiles to one
+        // colour description): the first coded input's property
+        // describes them.
+        if let Some(c) = Self::first_coded(node).and_then(|leaf| leaf.properties.nclx()) {
+            return (c.clone(), false);
+        }
+        let from_bitstream = match self.unsignalled_colour {
+            U::MiafDefault => false,
+            U::Bitstream => true,
+            _ => !file.file_type.has_brand(&crate::ftyp::BRAND_MIAF),
+        };
+        let colr = from_bitstream
+            .then(|| self.bitstream_colour(file, node))
+            .flatten()
+            .unwrap_or(Colr::MIAF_DEFAULT);
+        (colr, false)
+    }
+
+    /// The first coded picture `node` is made of: itself, or the first
+    /// input of its derivation chain.
+    fn first_coded(node: &ImageNode) -> Option<&ImageNode> {
+        let mut leaf = node;
+        let mut steps = 0;
+        while !matches!(leaf.kind, ImageKind::Coded(_)) {
+            leaf = leaf.inputs.first()?;
+            steps += 1;
+            if steps > crate::derived::MAX_DERIVATION_DEPTH {
+                return None;
+            }
+        }
+        Some(leaf)
+    }
+
+    /// What the bitstream of the first coded picture under `node`
+    /// says of its colour, each code point it leaves unspecified taken
+    /// from the MIAF default. An HEVC or AVC bitstream that carries no
+    /// range flag is limited range (the flag is inferred as 0 when
+    /// absent: H.265 E.3.1, H.264 E.2.1); an AV1 sequence header always
+    /// carries one. The description is read from the decoder
+    /// configuration; a codec that cannot answer from it alone (an
+    /// `av1C` without its sequence header) is handed the item's data.
+    /// `None` when no coded picture or no decoder for it is found.
+    fn bitstream_colour<D: AsRef<[u8]>>(
+        &self,
+        file: &HeifFile<D>,
+        node: &ImageNode,
+    ) -> Option<Colr> {
+        let leaf = Self::first_coded(node)?;
+        let params = Self::codec_parameters(leaf).ok()?;
+        let mut dec = self.instantiate(&params).ok()?;
+        let named =
+            |s: &oxideav_core::ColorSignal| s.range != oxideav_core::ColorRange::Unspecified;
+        let mut signal = dec.output_params().map(|p| p.color_signal);
+        let inferred_limited = matches!(params.codec_id.as_str(), CODEC_ID_HEVC | CODEC_ID_AVC);
+        if !inferred_limited && !signal.as_ref().is_some_and(named) {
+            // The sequence header travels with the picture.
+            let data = self.item_payload(file, leaf.item.id).ok()?;
+            let pkt = Packet::new(0, TimeBase::new(1, 1), data.into_owned()).with_keyframe(true);
+            if dec.send_packet(&pkt).is_ok() {
+                // A picture or the announcement of its shape, whichever
+                // the codec has first.
+                let _ = dec.receive_frame();
+                signal = dec.output_params().map(|p| p.color_signal).or(signal);
+            }
+        }
+        Some(colr_of_signal(&signal?, inferred_limited))
     }
 
     /// Select what a decoded `tmap` item yields (see [`ToneMapOutput`]).
@@ -2451,6 +2542,33 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
     }
 }
 
+/// The `nclx` description of a bitstream's own colour signal: the code
+/// points it leaves unspecified (2) from the MIAF 7.3.6.4 default, an
+/// unspecified range as limited when the codec infers an absent flag
+/// that way (`inferred_limited`), else the default's full range.
+pub(crate) fn colr_of_signal(signal: &oxideav_core::ColorSignal, inferred_limited: bool) -> Colr {
+    let Colr::Nclx {
+        primaries: dp,
+        transfer: dt,
+        matrix: dm,
+        full_range: df,
+    } = Colr::MIAF_DEFAULT
+    else {
+        return Colr::MIAF_DEFAULT;
+    };
+    let pick = |v: u8, d: u16| if v == 2 { d } else { u16::from(v) };
+    Colr::Nclx {
+        primaries: pick(signal.primaries.code_point(), dp),
+        transfer: pick(signal.transfer.code_point(), dt),
+        matrix: pick(signal.matrix.code_point(), dm),
+        full_range: match signal.range {
+            oxideav_core::ColorRange::Full => true,
+            oxideav_core::ColorRange::Limited => false,
+            _ => df && !inferred_limited,
+        },
+    }
+}
+
 /// Decode `item_id` (coded or derived) to its output image with alpha,
 /// depth, colour information and metadata resolved.
 pub fn decode_item<D: AsRef<[u8]>>(
@@ -2490,10 +2608,7 @@ pub fn decode_item<D: AsRef<[u8]>>(
         (ImageKind::ToneMap(_), ToneMapOutput::Base, Some(base)) => base,
         _ => &node,
     };
-    let (nclx, nclx_explicit) = match colour_node.properties.nclx() {
-        Some(c) => (c.clone(), true),
-        None => (Colr::MIAF_DEFAULT, false),
-    };
+    let (nclx, nclx_explicit) = decoder.colour_of(file, colour_node);
     let icc_profile = colour_node.properties.icc_profile().map(<[u8]>::to_vec);
     let gain_map = find_gain_map(file, &node, &mut session)?;
     let (exif, xmp) = metadata_payloads(file, &node)?;
@@ -2666,6 +2781,30 @@ pub(crate) fn metadata_payloads<D: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bitstream's own colour description as an `nclx`: unspecified
+    /// code points from the MIAF default; a range the bitstream does
+    /// not name is limited for HEVC / AVC (the absent flag is inferred
+    /// as 0) and the default's full range otherwise.
+    #[test]
+    fn bitstream_colour_fills_the_unspecified_and_infers_the_range() {
+        use oxideav_core::{ColorRange as R, ColorSignal};
+        let nclx = |p, t, m, full| Colr::Nclx {
+            primaries: p,
+            transfer: t,
+            matrix: m,
+            full_range: full,
+        };
+        let silent = ColorSignal::default();
+        assert_eq!(colr_of_signal(&silent, true), nclx(1, 13, 6, false));
+        assert_eq!(colr_of_signal(&silent, false), nclx(1, 13, 6, true));
+        let full = ColorSignal::from_code_points(2, 2, 2, true);
+        assert_eq!(colr_of_signal(&full, true), nclx(1, 13, 6, true));
+        let bt2020 = ColorSignal::new(R::Limited, 9.into(), 16.into(), 9.into());
+        assert_eq!(colr_of_signal(&bt2020, false), nclx(9, 16, 9, false));
+        let named = ColorSignal::new(R::Unspecified, 1.into(), 1.into(), 1.into());
+        assert_eq!(colr_of_signal(&named, true), nclx(1, 1, 1, false));
+    }
     use crate::image::Chroma;
     use oxideav_core::{VideoFrame, VideoPlane};
 

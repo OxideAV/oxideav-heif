@@ -472,8 +472,24 @@ pub struct Track {
     /// 14496-12 §8.10.2 — a `cprt` in a track applies to that track),
     /// in file order.
     pub copyrights: Vec<Copyright>,
+    /// `tkhd.alternate_group` (ISO/IEC 14496-12 §8.3.2): tracks
+    /// sharing a non-zero value hold alternate data for one another —
+    /// only one of them should be played; 0 says nothing.
+    pub alternate_group: u16,
 }
 impl Track {
+    /// `self` in the alternate group `alternate_group`.
+    pub fn with_alternate_group(mut self, alternate_group: u16) -> Self {
+        self.alternate_group = alternate_group;
+        self
+    }
+    /// `true` for a thumbnail image sequence track (HEIF §7.5.2): a
+    /// track that links to its master track with a `thmb` track
+    /// reference. Its samples are the thumbnails of the master's
+    /// time-parallel samples, not pictures of their own.
+    pub fn is_thumbnail(&self) -> bool {
+        !self.references_of(b"thmb").is_empty()
+    }
     /// `self` with its track-level copyright declarations.
     pub fn with_copyrights(mut self, copyrights: Vec<Copyright>) -> Self {
         self.copyrights = copyrights;
@@ -522,6 +538,7 @@ impl Track {
             sample_group_descriptions,
             meta: None,
             copyrights: Vec::new(),
+            alternate_group: 0,
         }
     }
 }
@@ -1199,6 +1216,7 @@ struct Tkhd {
     track_id: u32,
     duration: u64,
     flags: u32,
+    alternate_group: u16,
     width: u32,
     height: u32,
     matrix: [i32; 9],
@@ -1222,7 +1240,7 @@ fn parse_tkhd(p: &[u8]) -> Result<Tkhd> {
     };
     r.skip(8, "tkhd reserved")?;
     r.skip(2, "tkhd layer")?;
-    r.skip(2, "tkhd alternate_group")?;
+    let alternate_group = r.u16("tkhd alternate_group")?;
     r.skip(2, "tkhd volume")?;
     r.skip(2, "tkhd reserved")?;
     let mut matrix = [0i32; 9];
@@ -1235,6 +1253,7 @@ fn parse_tkhd(p: &[u8]) -> Result<Tkhd> {
         track_id,
         duration,
         flags,
+        alternate_group,
         width,
         height,
         matrix,
@@ -1369,6 +1388,7 @@ fn parse_trak(trak: &[u8], file_len: u64) -> Result<Track> {
         sample_group_descriptions,
         meta,
         copyrights,
+        alternate_group: tk.alternate_group,
     })
 }
 
@@ -1937,6 +1957,7 @@ mod tests {
             sample_group_descriptions: vec![],
             meta: None,
             copyrights: Vec::new(),
+            alternate_group: 0,
         };
         assert_eq!(
             t.orientation(),
@@ -2063,6 +2084,7 @@ mod tests {
             sample_group_descriptions: vec![desc2],
             meta: None,
             copyrights: Vec::new(),
+            alternate_group: 0,
         };
         assert_eq!(t.group_description_index(b"eqiv", None, 0), Some(1));
         assert_eq!(t.group_description_index(b"eqiv", Some(7), 0), Some(1));

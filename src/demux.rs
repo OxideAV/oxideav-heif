@@ -177,23 +177,17 @@ fn still_layers<D: AsRef<[u8]>>(
     Vec::new()
 }
 
-/// The effective colour information of an item (its `nclx`, else the
-/// MIAF §7.3.6.4 default).
-fn item_colour(node: &ImageNode) -> crate::props::Colr {
-    node.properties
-        .nclx()
-        .cloned()
-        .unwrap_or(crate::props::Colr::MIAF_DEFAULT)
-}
-
-/// The colour information a decoded item carries: a `tmap` decodes to
-/// its base rendition by default, with the base's colour information
-/// ([`decode::ToneMapOutput`]); every other item its own.
-fn output_colour(node: &ImageNode) -> crate::props::Colr {
-    match (&node.kind, node.inputs.first()) {
-        (ImageKind::ToneMap(_), Some(base)) => item_colour(base),
-        _ => item_colour(node),
-    }
+/// The colour information a decoded item carries
+/// ([`decode::ItemDecoder::colour_of`]: its `nclx`, else the
+/// bitstream's description or the MIAF §7.3.6.4 default): a `tmap`
+/// decodes to its base rendition by default, with the base's colour
+/// information ([`decode::ToneMapOutput`]); every other item its own.
+fn output_colour<D: AsRef<[u8]>>(file: &HeifFile<D>, node: &ImageNode) -> crate::props::Colr {
+    let of = match (&node.kind, node.inputs.first()) {
+        (ImageKind::ToneMap(_), Some(base)) => base,
+        _ => node,
+    };
+    decode::ItemDecoder::direct().colour_of(file, of).0
 }
 
 /// Codec id for a sample-entry type, through the resolver first and
@@ -500,7 +494,7 @@ fn still_groups<D: AsRef<[u8]>>(file: &HeifFile<D>, primary: &ImageNode) -> Vec<
                 partners.push(l);
                 partners.push(r);
             }
-            let colour = output_colour(&node);
+            let colour = output_colour(file, &node);
             match groups
                 .iter_mut()
                 .find(|g| g.layout == Some(fmt) && g.size == Some(size) && g.colour == colour)
@@ -522,7 +516,7 @@ fn still_groups<D: AsRef<[u8]>>(file: &HeifFile<D>, primary: &ImageNode) -> Vec<
             items: vec![pid],
             layout: predicted.map(|p| p.0),
             size: predicted.map(|p| p.1),
-            colour: output_colour(primary),
+            colour: output_colour(file, primary),
             first: primary.clone(),
         });
     }
@@ -629,7 +623,7 @@ impl HeifDemuxer {
                     items: vec![node.item.id],
                     layout: predicted.map(|p| p.0),
                     size: predicted.map(|p| p.1),
-                    colour: output_colour(&node),
+                    colour: output_colour(&file, &node),
                     first: node.clone(),
                 });
             }

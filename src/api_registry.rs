@@ -18,7 +18,7 @@ use oxideav_core::{
 
 use crate::api::{
     ColorInfo, ColorRange, DecodeOptions, Frame, HeifImage, Metadata, PartialDecode, PixelFormat,
-    RgbImage, RgbaImage, SkippedEntry, sequence_tracks,
+    RgbImage, RgbaImage, SkippedEntry,
 };
 use crate::compose::{apply_clap, attach_alpha_owned};
 use crate::decode::{
@@ -140,7 +140,9 @@ pub fn item_decoder(opts: &DecodeOptions) -> ItemDecoder<'static> {
     if opts.base_layer_fallback {
         d = d.base_layer_fallback();
     }
-    d = d.with_irap_layers_only(opts.irap_layers_only);
+    d = d
+        .with_irap_layers_only(opts.irap_layers_only)
+        .with_unsignalled_colour(opts.unsignalled_colour);
     if let Some(n) = opts.reference_white_nits {
         d = d.with_reference_white(n);
     }
@@ -381,7 +383,7 @@ fn decode_all_inner(
         }
     }
     if let Some(movie) = parse_movie(&file)? {
-        for track in sequence_tracks(&movie) {
+        for track in crate::api::sequence_tracks_of(&movie, opts.all_tracks) {
             match decode_track(&file, &movie, track, opts) {
                 Ok(f) => frames.extend(f),
                 Err(e) => match skipped.as_deref_mut() {
@@ -530,28 +532,24 @@ fn drain_track(
 /// `nclx` `colr`; without one, what the bitstream signals (ISO/IEC
 /// 14496-12 §12.1.5.1: the box over-rides the information in the
 /// bitstream — which therefore stands when there is no box), each
-/// code point it leaves unspecified, and the range when it names
-/// none, taken from the MIAF §7.3.6.4 default.
-fn track_color(colrs: &[Colr], bitstream: Option<&oxideav_core::ColorSignal>) -> ColorInfo {
+/// code point it leaves unspecified taken from the MIAF §7.3.6.4
+/// default. A bitstream that names no range is limited range when its
+/// codec infers the absent flag that way (`inferred_limited`: HEVC and
+/// AVC — H.265 E.3.1, H.264 E.2.1), else the default's full range.
+fn track_color(
+    colrs: &[Colr],
+    bitstream: Option<&oxideav_core::ColorSignal>,
+    inferred_limited: bool,
+) -> ColorInfo {
     if let Some(colr) = colrs.iter().find(|c| matches!(c, Colr::Nclx { .. })) {
         return ColorInfo::from_colr(colr);
     }
-    let default = ColorInfo::from_colr(&Colr::MIAF_DEFAULT);
-    let Some(signal) = bitstream else {
-        return default;
-    };
-    let signalled = ColorInfo::from_color_signal(signal);
-    // 2 is H.273's "unspecified" for all three code points.
-    let pick = |v: u8, d: u8| if v == 2 { d } else { v };
-    ColorInfo::new(
-        match signalled.range {
-            ColorRange::Unspecified => default.range,
-            r => r,
-        },
-        pick(signalled.primaries, default.primaries),
-        pick(signalled.transfer, default.transfer),
-        pick(signalled.matrix, default.matrix),
-    )
+    match bitstream {
+        Some(signal) => {
+            ColorInfo::from_colr(&crate::decode::colr_of_signal(signal, inferred_limited))
+        }
+        None => ColorInfo::from_colr(&Colr::MIAF_DEFAULT),
+    }
 }
 
 /// The frames of one image-sequence track (its alpha track composed
@@ -581,7 +579,12 @@ fn decode_track<D: AsRef<[u8]>>(
         }
         None => None,
     };
-    let color = track_color(&entry.colr, signal.as_ref());
+    let inferred_limited = entry_layout(entry).is_some()
+        && matches!(
+            &entry.entry_type,
+            b"hvc1" | b"hev1" | b"hvc2" | b"hev2" | b"avc1" | b"avc3"
+        );
+    let color = track_color(&entry.colr, signal.as_ref(), inferred_limited);
     // The sequence-level metadata (HEIF §8.3: the track's MetaBox) on
     // every frame, refined per frame by the time-parallel samples of
     // the Exif / XMP metadata tracks describing this track.
@@ -1470,18 +1473,30 @@ mod tests {
     fn track_colour_falls_back_to_the_bitstream_then_the_default() {
         use oxideav_core::{ColorRange as R, ColorSignal};
         let default = ColorInfo::new(ColorRange::Full, 1, 13, 6);
-        assert_eq!(track_color(&[], None), default);
+        assert_eq!(track_color(&[], None, false), default);
+        assert_eq!(track_color(&[], None, true), default);
         // Limited range, nothing else named (what a video encoder
         // writes for an untagged source).
         let limited = ColorSignal::from_code_points(2, 2, 2, false);
         assert_eq!(
-            track_color(&[], Some(&limited)),
+            track_color(&[], Some(&limited), false),
             ColorInfo::new(ColorRange::Limited, 1, 13, 6)
         );
+        // No range named: full for a codec that always codes one, and
+        // limited where the codec infers the absent flag as limited
+        // (an HEVC / AVC bitstream without the VUI fields).
         let bt2020 = ColorSignal::new(R::Unspecified, 9.into(), 16.into(), 9.into());
         assert_eq!(
-            track_color(&[], Some(&bt2020)),
+            track_color(&[], Some(&bt2020), false),
             ColorInfo::new(ColorRange::Full, 9, 16, 9)
+        );
+        assert_eq!(
+            track_color(&[], Some(&bt2020), true),
+            ColorInfo::new(ColorRange::Limited, 9, 16, 9)
+        );
+        assert_eq!(
+            track_color(&[], Some(&ColorSignal::default()), true),
+            ColorInfo::new(ColorRange::Limited, 1, 13, 6)
         );
         // The box wins (ISO/IEC 14496-12 12.1.5.1), an ICC box alone
         // does not stand in for the code points.
@@ -1492,7 +1507,7 @@ mod tests {
             full_range: true,
         };
         assert_eq!(
-            track_color(std::slice::from_ref(&nclx), Some(&limited)),
+            track_color(std::slice::from_ref(&nclx), Some(&limited), true),
             ColorInfo::new(ColorRange::Full, 1, 1, 1)
         );
     }

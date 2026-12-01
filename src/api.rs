@@ -48,6 +48,20 @@ pub fn info_of<D: AsRef<[u8]>>(file: &HeifFile<D>) -> Result<ImageInfo> {
             let colour_node = colour_node_of(&node);
             let (color, explicit) = match colour_node.properties.nclx() {
                 Some(c) => (ColorInfo::from_colr(c), true),
+                // Without the property: what the decode will report
+                // (the bitstream is consulted through the codec crates;
+                // the standalone build has none and answers the MIAF
+                // default).
+                #[cfg(feature = "registry")]
+                None => (
+                    ColorInfo::from_colr(
+                        &crate::decode::ItemDecoder::direct()
+                            .colour_of(file, colour_node)
+                            .0,
+                    ),
+                    false,
+                ),
+                #[cfg(not(feature = "registry"))]
                 None => (ColorInfo::default(), false),
             };
             let format = PixelFormat::from_layout_promoting(layout, explicit && color.matrix == 0);
@@ -149,12 +163,41 @@ pub(crate) fn colour_node_of(node: &ImageNode) -> &ImageNode {
 
 /// The visual tracks [`decode_all`](crate::decode_all) yields frames
 /// from: image-sequence / video tracks that are not auxiliaries (an
-/// alpha track is composed into its master's frames).
+/// alpha track is composed into its master's frames), not thumbnail
+/// tracks (HEIF §7.5.2: the `thmb`-linked track holds the thumbnails
+/// of its master's samples) and, of the tracks sharing a non-zero
+/// `alternate_group` — alternate data for one another, of which one
+/// is played (ISO/IEC 14496-12 §8.3.2) — the first image sequence
+/// (`pict`) track, else the first track.
 pub(crate) fn sequence_tracks(movie: &Movie) -> impl Iterator<Item = &Track> {
-    movie
-        .tracks
-        .iter()
-        .filter(|t| t.is_visual() && &t.handler != b"auxv" && t.aux_kind().is_none())
+    sequence_tracks_of(movie, false)
+}
+
+/// [`sequence_tracks`], or with `all` every visual track that is not
+/// an auxiliary ([`DecodeOptions::all_tracks`]).
+pub(crate) fn sequence_tracks_of(movie: &Movie, all: bool) -> impl Iterator<Item = &Track> {
+    let shown = move |t: &&Track| {
+        if all {
+            return t.is_visual() && &t.handler != b"auxv" && t.aux_kind().is_none();
+        }
+        t.is_visual() && &t.handler != b"auxv" && t.aux_kind().is_none() && !t.is_thumbnail()
+    };
+    movie.tracks.iter().filter(shown).filter(move |t| {
+        if all || t.alternate_group == 0 {
+            return true;
+        }
+        let group = || {
+            movie
+                .tracks
+                .iter()
+                .filter(shown)
+                .filter(|o| o.alternate_group == t.alternate_group)
+        };
+        let chosen = group()
+            .find(|o| &o.handler == b"pict")
+            .or_else(|| group().next());
+        chosen.is_some_and(|c| c.track_id == t.track_id)
+    })
 }
 
 fn sequence_frame_count(movie: Option<&Movie>) -> u64 {
@@ -1177,6 +1220,34 @@ impl ImageInfo {
     }
 }
 
+/// Which colour description a coded image **without an `nclx` colour
+/// property** is shown with.
+///
+/// Two documents answer, differently. ISO/IEC 14496-12 12.1.5.1: the
+/// `colr` box takes precedence over the colour information of the
+/// bitstream — which therefore stands when there is no box (for HEVC
+/// and AVC an absent range flag is inferred as limited range; H.265
+/// E.3.1, H.264 E.2.1). MIAF 7.3.6.4: an image of a MIAF file without
+/// the property has the default one — BT.709 primaries, the sRGB
+/// transfer, the BT.601 matrix, **full range** — and the bitstream's
+/// information is ignored (its NOTE 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnsignalledColour {
+    /// Each document where it applies: the MIAF default in a file that
+    /// declares the `miaf` brand, the bitstream's description
+    /// elsewhere (the code points it leaves unspecified taken from the
+    /// MIAF default). The default.
+    #[default]
+    Standard,
+    /// The bitstream's description in every file, MIAF or not — what
+    /// the black-box readers this crate is measured against do.
+    Bitstream,
+    /// The MIAF default in every file (this crate's behaviour before
+    /// the choice existed).
+    MiafDefault,
+}
+
 /// Decoding options: limits (enforced before any decode or allocation),
 /// strictness, and the HEIF-specific selections.
 #[derive(Clone, Debug, PartialEq)]
@@ -1235,6 +1306,14 @@ pub struct DecodeOptions {
     /// How protection records are read (see
     /// [`CencReading`](crate::cenc::CencReading); strict by default).
     pub cenc_reading: crate::cenc::CencReading,
+    /// The colour description of a coded image without an `nclx`
+    /// colour property (see [`UnsignalledColour`]).
+    pub unsignalled_colour: UnsignalledColour,
+    /// [`decode_all`](crate::decode_all) yields the frames of every
+    /// visual track that is not an auxiliary — thumbnail tracks (HEIF
+    /// §7.5.2) and every member of an alternate group included —
+    /// instead of the tracks a player shows. Off by default.
+    pub all_tracks: bool,
 }
 
 impl Default for DecodeOptions {
@@ -1254,6 +1333,8 @@ impl Default for DecodeOptions {
             tile_resolver: None,
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
+            unsignalled_colour: UnsignalledColour::Standard,
+            all_tracks: false,
         }
     }
 }
@@ -1288,7 +1369,21 @@ impl DecodeOptions {
             tile_resolver: None,
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
+            unsignalled_colour: UnsignalledColour::Standard,
+            all_tracks: false,
         }
+    }
+
+    /// Set [`DecodeOptions::all_tracks`].
+    pub fn with_all_tracks(mut self, all_tracks: bool) -> Self {
+        self.all_tracks = all_tracks;
+        self
+    }
+
+    /// Set [`DecodeOptions::unsignalled_colour`].
+    pub fn with_unsignalled_colour(mut self, unsignalled_colour: UnsignalledColour) -> Self {
+        self.unsignalled_colour = unsignalled_colour;
+        self
     }
 
     /// Set [`DecodeOptions::max_width`].
@@ -1500,6 +1595,77 @@ mod tests {
 
     fn layout(c: Chroma, d: u8, a: bool) -> HeifPixelFormat {
         HeifPixelFormat::new(c, d, a).unwrap()
+    }
+
+    /// The tracks a file's sequence frames come from: not the
+    /// thumbnail track of another (HEIF 7.5.2), not an auxiliary, and
+    /// one track of an alternate group (ISO/IEC 14496-12 8.3.2) — the
+    /// image sequence over the video track.
+    #[test]
+    fn sequence_tracks_leave_out_thumbnails_and_alternates() {
+        let track = |id: u32, handler: &[u8; 4], group: u16, refs: Vec<([u8; 4], Vec<u32>)>| {
+            Track::new(
+                id,
+                true,
+                true,
+                *handler,
+                1000,
+                0,
+                16,
+                16,
+                [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000],
+                Vec::new(),
+                Vec::new(),
+                refs,
+                Vec::new(),
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_alternate_group(group)
+        };
+        let ids = |tracks: Vec<Track>, all: bool| -> Vec<u32> {
+            let movie = Movie::new(1000, 0, tracks, Vec::new(), Vec::new());
+            sequence_tracks_of(&movie, all)
+                .map(|t| t.track_id)
+                .collect()
+        };
+        // An image sequence and its thumbnail track, in one alternate
+        // group as 7.5.2 recommends.
+        let with_thumbs = || {
+            vec![
+                track(1, b"pict", 1, vec![]),
+                track(2, b"pict", 1, vec![(*b"thmb", vec![1])]),
+            ]
+        };
+        assert_eq!(ids(with_thumbs(), false), vec![1]);
+        assert_eq!(ids(with_thumbs(), true), vec![1, 2]);
+        // A video track and an image sequence as alternates, the video
+        // first in the file: the image sequence is the one shown.
+        let alternates = || vec![track(1, b"vide", 3, vec![]), track(2, b"pict", 3, vec![])];
+        assert_eq!(ids(alternates(), false), vec![2]);
+        assert_eq!(ids(alternates(), true), vec![1, 2]);
+        // Two video tracks of one group: the first.
+        let videos = vec![track(5, b"vide", 9, vec![]), track(6, b"vide", 9, vec![])];
+        assert_eq!(ids(videos, false), vec![5]);
+        // Group 0 says nothing: both; different groups: both; an
+        // auxiliary handler: never.
+        let unrelated = vec![
+            track(1, b"pict", 0, vec![]),
+            track(2, b"pict", 0, vec![]),
+            track(3, b"pict", 4, vec![]),
+            track(4, b"pict", 5, vec![]),
+            track(7, b"auxv", 0, vec![(*b"auxl", vec![1])]),
+        ];
+        assert_eq!(ids(unrelated, false), vec![1, 2, 3, 4]);
+        // A thumbnail track alone in its group does not stand in for
+        // its master.
+        let lone = vec![
+            track(1, b"pict", 0, vec![]),
+            track(2, b"pict", 2, vec![(*b"thmb", vec![1])]),
+        ];
+        assert_eq!(ids(lone, false), vec![1]);
     }
 
     #[test]
