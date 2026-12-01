@@ -798,6 +798,20 @@ impl Orientation {
     }
 }
 
+/// How the rows of a picture taken through `ops` are fed by the
+/// picture before them: `(columns, descending)` — whether a row of the
+/// oriented picture is a column of the source (an odd number of
+/// quarter turns), and whether the first oriented rows come from the
+/// last source rows (or columns) instead of the first.
+#[cfg(feature = "registry")]
+pub(crate) fn oriented_row_source(ops: &[Reorient]) -> (bool, bool) {
+    let o = Orientation::of(ops);
+    // Any plane larger than one sample on both axes tells: where the
+    // first sample lands.
+    let (_, y) = o.map((2, 2), (0, 0));
+    (o.swaps_axes(), y != 0)
+}
+
 /// A grid tile turned to the orientation of its canvas ahead of its
 /// placement ([`TileTurner::turn`]): every plane of the tile permuted
 /// as the canvas is, so that placing it is a copy of rows.
@@ -948,6 +962,13 @@ impl GridCanvas {
             orientation: Orientation::of(ops),
             oriented: false,
         }
+    }
+
+    /// The size and layout of the tiles placed so far (the first tile
+    /// fixes them).
+    #[cfg(feature = "registry")]
+    pub(crate) fn tile_shape(&self) -> Option<(u32, u32, HeifPixelFormat)> {
+        self.tile.map(|(w, h, f, _)| (w, h, f))
     }
 
     /// What turns tiles for this canvas on another thread.

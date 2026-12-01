@@ -130,6 +130,54 @@ fn decode_checked_item_sharing<D: AsRef<[u8]>>(
     Ok(img)
 }
 
+/// Decode the image band by band into `sink` — the bounded-memory
+/// path for large pictures: `sink` receives the row a band starts at
+/// and the band as a [`HeifImage`] of the full width (colour
+/// information filled, metadata left to [`info`](crate::info) /
+/// [`decode_file_item`]), top to bottom; the bands' planes one after
+/// another are byte for byte what [`decode_with`] returns.
+///
+/// A picture stored as a `grid` of plain coded tiles (a phone's 12 MP
+/// or 48 MP still) is decoded one tile row at a time, so the reader
+/// never holds more than one row of tiles (plus the tiles in flight
+/// under `opts.threads`, which decodes the tiles of a row in
+/// parallel): a caller that scales, converts or stores each band and
+/// drops it keeps the peak near one band whatever the picture's size.
+/// Every other shape is decoded whole and delivered as one band
+/// ([`BandedDecode::is_banded`](crate::decode::BandedDecode::is_banded)).
+/// The limits and strictness of `opts` apply as in [`decode_with`];
+/// the item is `opts.item_id` or the primary (no `altr` fall-back).
+pub fn decode_bands_with<F>(
+    bytes: &[u8],
+    opts: &DecodeOptions,
+    mut sink: F,
+) -> Result<crate::decode::BandedDecode>
+where
+    F: FnMut(u32, HeifImage) -> Result<()>,
+{
+    opts.check_input(bytes.len())?;
+    let file = HeifFile::parse_borrowed(bytes)?;
+    check_strict(&file, opts)?;
+    let id = match opts.item_id {
+        Some(id) => id,
+        None => file.primary_item()?.id,
+    };
+    let node = build_graph(&file, id)?;
+    let (w, h) = node.output_size()?;
+    opts.check_dims(w, h)?;
+    // The colour of the picture [`decode_file_item`] reports: a tone
+    // map shown as its base rendition carries the base's.
+    let colour_node = match (&node.kind, opts.tone_mapped, node.inputs.first()) {
+        (crate::derived::ImageKind::ToneMap(_), false, Some(base)) => base,
+        _ => &node,
+    };
+    let color = ColorInfo::from_colr(&item_decoder(opts).colour_of(&file, colour_node).0);
+    crate::decode::decode_item_bands(&file, id, item_decoder_for(opts), |y, band| {
+        opts.check_dims(band.width, band.height)?;
+        sink(y, HeifImage::from_frame(band, color, Metadata::default()))
+    })
+}
+
 /// The [`ItemDecoder`] `opts` describe (direct codec factories),
 /// without `opts.tile_resolver` (see [`item_decoder_for`]).
 pub fn item_decoder(opts: &DecodeOptions) -> ItemDecoder<'static> {

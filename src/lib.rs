@@ -131,12 +131,15 @@ pub use miaf::{MiafProfile, MiafReport, MiafViolation};
 
 #[cfg(feature = "registry")]
 pub use api_registry::{
-    blobs_of_metadata, decode, decode_all, decode_all_partial, decode_all_with, decode_file,
-    decode_file_item, decode_from, decode_rgb8, decode_rgba8, decode_with, encode, encode_all,
-    encode_owned, encode_rgb8, encode_rgba8, encode_to, metadata_of_blobs,
+    blobs_of_metadata, decode, decode_all, decode_all_partial, decode_all_with, decode_bands_with,
+    decode_file, decode_file_item, decode_from, decode_rgb8, decode_rgba8, decode_with, encode,
+    encode_all, encode_owned, encode_rgb8, encode_rgba8, encode_to, metadata_of_blobs,
 };
 #[cfg(feature = "registry")]
-pub use decode::{DecodedImage, ItemDecoder, decode_item, decode_primary};
+pub use decode::{
+    BandedDecode, DecodedImage, ItemDecoder, decode_item, decode_item_bands, decode_primary,
+    decode_primary_bands,
+};
 #[cfg(feature = "registry")]
 pub use demux::{HeifCodec, HeifDecoderOptions, HeifDemuxer, make_decoder};
 #[cfg(feature = "registry")]

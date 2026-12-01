@@ -41,6 +41,39 @@ fn fnv1a64(planes: &[oxideav_heif::Plane]) -> u64 {
     h
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a64_from(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
+    fnv1a64_from(FNV_OFFSET, bytes)
+}
+
+/// One running FNV-1a per plane, so a picture fed band by band and a
+/// picture fed whole give the same value.
+#[derive(Default)]
+struct PlaneDigests(Vec<u64>);
+
+impl PlaneDigests {
+    fn feed(&mut self, plane: usize, bytes: &[u8]) {
+        if self.0.len() <= plane {
+            self.0.resize(plane + 1, FNV_OFFSET);
+        }
+        self.0[plane] = fnv1a64_from(self.0[plane], bytes);
+    }
+    fn value(&self) -> u64 {
+        self.0
+            .iter()
+            .fold(FNV_OFFSET, |h, d| fnv1a64_from(h, &d.to_le_bytes()))
+    }
+}
+
 /// The registry path: the `"heif"` demuxer's first still packet
 /// through the registry's `"heif"` decoder under `threads` workers.
 /// Returns the frame and the stream parameters describing it.
@@ -125,6 +158,142 @@ fn main() {
             .expect("decode")
             .to_rgba8_with_threads(threads);
         println!("{} bytes", rgba.len());
+        return;
+    }
+    // `--child-bands <file> [threads] [planes|rgba]`: the primary
+    // decoded band by band, each band reduced to a digest (after its
+    // conversion to packed RGBA for `rgba`) and dropped — the
+    // bounded-memory path (peak RSS measured by the parent).
+    if args[0] == "--child-bands" {
+        let bytes = std::fs::read(&args[1]).expect("read");
+        let threads: usize = args.get(2).and_then(|t| t.parse().ok()).unwrap_or(1);
+        let rgba = args.get(3).is_some_and(|m| m == "rgba");
+        let opts = oxideav_heif::api::DecodeOptions::default().with_threads(Some(threads));
+        let mut digest = PlaneDigests::default();
+        let how = oxideav_heif::decode_bands_with(&bytes, &opts, |_, band| {
+            if rgba {
+                digest.feed(0, &band.to_rgba8_with_threads(threads));
+            } else {
+                for (p, plane) in band.planes.iter().enumerate() {
+                    digest.feed(p, &plane.data);
+                }
+            }
+            Ok(())
+        })
+        .expect("decode");
+        println!("{} bands {:016x}", how.bands, digest.value());
+        return;
+    }
+    // `--bands [--runs N] [--threads N] <file>...`: the whole-picture
+    // decode against the band-by-band one — time, peak RSS of a fresh
+    // process for each (planes only, and with the conversion to packed
+    // RGBA), and the digests, which must agree.
+    if args[0] == "--bands" {
+        let mut runs = 5usize;
+        let mut threads = 1usize;
+        let mut files = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--runs" => {
+                    runs = args[i + 1].parse().expect("--runs N");
+                    i += 1;
+                }
+                "--threads" => {
+                    threads = args[i + 1].parse().expect("--threads N");
+                    i += 1;
+                }
+                a => files.push(PathBuf::from(a)),
+            }
+            i += 1;
+        }
+        println!(
+            "| File | Picture | Bands | Whole decode | Band decode (median of {runs}, {threads} worker(s)) | Peak RSS whole | Peak RSS bands | Peak RSS whole + RGBA | Peak RSS bands + RGBA |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|");
+        for path in files {
+            let bytes = std::fs::read(&path).expect("read");
+            let opts = oxideav_heif::api::DecodeOptions::default().with_threads(Some(threads));
+            let (mut whole, mut banded) = (Vec::new(), Vec::new());
+            let mut shape = String::new();
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                let img = oxideav_heif::decode_with(&bytes, &opts).expect("decode");
+                let t1 = Instant::now();
+                let mut want = PlaneDigests::default();
+                for (p, plane) in img.planes.iter().enumerate() {
+                    want.feed(p, &plane.data);
+                }
+                let want_rgba = fnv1a64_bytes(&img.to_rgba8_with_threads(threads));
+                let dims = (img.width(), img.height());
+                drop(img);
+                let mut got = PlaneDigests::default();
+                let mut got_rgba = FNV_OFFSET;
+                let t2 = Instant::now();
+                let mut spent_outside = Duration::ZERO;
+                let how = oxideav_heif::decode_bands_with(&bytes, &opts, |_, band| {
+                    let t = Instant::now();
+                    for (p, plane) in band.planes.iter().enumerate() {
+                        got.feed(p, &plane.data);
+                    }
+                    got_rgba = fnv1a64_from(got_rgba, &band.to_rgba8_with_threads(threads));
+                    spent_outside += t.elapsed();
+                    Ok(())
+                })
+                .expect("band decode");
+                let t3 = Instant::now();
+                assert_eq!(got.value(), want.value(), "the bands are not the picture");
+                assert_eq!(got_rgba, want_rgba, "the bands' RGBA is not the picture's");
+                assert_eq!((how.width, how.height), dims);
+                whole.push(t1 - t0);
+                banded.push((t3 - t2).saturating_sub(spent_outside));
+                shape = format!(
+                    "{}×{} | {} of {} rows",
+                    how.width, how.height, how.bands, how.band_rows
+                );
+            }
+            let rss = |mode: &[&str]| -> String {
+                Command::new("/usr/bin/time")
+                    .arg(if cfg!(target_os = "macos") {
+                        "-l"
+                    } else {
+                        "-v"
+                    })
+                    .arg(std::env::current_exe().expect("exe"))
+                    .arg(mode[0])
+                    .arg(&path)
+                    .arg(threads.to_string())
+                    .args(&mode[1..])
+                    .output()
+                    .ok()
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stderr)
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().contains("maximum resident set size"))
+                            .and_then(|l| l.split_whitespace().find_map(|w| w.parse::<u64>().ok()))
+                    })
+                    .map(|v| {
+                        let b = if cfg!(target_os = "macos") {
+                            v
+                        } else {
+                            v * 1024
+                        };
+                        format!("{:.0} MiB", b as f64 / 1048576.0)
+                    })
+                    .unwrap_or_else(|| "n/a".into())
+            };
+            let ms = |v: Vec<Duration>| median(v).as_secs_f64() * 1e3;
+            println!(
+                "| {} | {shape} | {:.0} ms | {:.0} ms | {} | {} | {} | {} |",
+                path.file_name().unwrap().to_string_lossy(),
+                ms(whole),
+                ms(banded),
+                rss(&["--child"]),
+                rss(&["--child-bands", "planes"]),
+                rss(&["--child-rgba"]),
+                rss(&["--child-bands", "rgba"]),
+            );
+        }
         return;
     }
     // `--rgba [--runs N] [--threads N] <file>...`: a viewer's path —

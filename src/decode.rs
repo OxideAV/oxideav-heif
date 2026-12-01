@@ -2727,6 +2727,268 @@ fn gain_map_target<D: AsRef<[u8]>>(
     Ok(Some((tmap_id, body, inputs)))
 }
 
+/// How [`decode_item_bands`] delivered a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BandedDecode {
+    /// Width of the output image.
+    pub width: u32,
+    /// Height of the output image.
+    pub height: u32,
+    /// Bands handed to the sink.
+    pub bands: u32,
+    /// Rows of the tallest band: the picture's height when it was
+    /// decoded whole.
+    pub band_rows: u32,
+}
+
+impl BandedDecode {
+    /// `true` when the picture arrived in more than one band — the
+    /// whole picture was never held.
+    pub fn is_banded(&self) -> bool {
+        self.bands > 1
+    }
+}
+
+/// The tile size of a grid that decodes band by band, and the
+/// rotations and mirrors it goes through: every tile a plain coded
+/// item used once (no transform, auxiliary or unrecognised essential
+/// property, no tile item, no extent-wise decode) announcing one even
+/// `ispe` size that covers the canvas, the grid itself of even size,
+/// without alpha, its transformative chain rotations and mirrors only
+/// — the conditions under which a band of the output depends on one
+/// row (or, turned a quarter, one column) of tiles alone: no promotion
+/// to 4:4:4 and no clean aperture.
+fn band_plan(
+    node: &ImageNode,
+) -> Option<(
+    crate::derived::GridDescriptor,
+    u32,
+    u32,
+    Vec<crate::compose::Reorient>,
+)> {
+    let ImageKind::Grid(g) = &node.kind else {
+        return None;
+    };
+    let ops: Vec<crate::compose::Reorient> = node
+        .properties
+        .transformative()
+        .map_while(|e| crate::compose::Reorient::of(&e.property))
+        .collect();
+    if node.alpha.is_some()
+        || node.properties.transformative().count() != ops.len()
+        || !node.properties.unsupported_essential().is_empty()
+        || g.output_width % 2 == 1
+        || g.output_height % 2 == 1
+        || node.inputs.len() != g.tile_count()
+    {
+        return None;
+    }
+    let first = node.inputs.first()?.properties.ispe()?;
+    let (tw, th) = (first.width, first.height);
+    if tw == 0
+        || th == 0
+        || tw % 2 == 1
+        || th % 2 == 1
+        || u64::from(tw) * u64::from(g.columns) < u64::from(g.output_width)
+        || u64::from(th) * u64::from(g.rows) < u64::from(g.output_height)
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let plain = node.inputs.iter().all(|t| {
+        matches!(t.kind, ImageKind::Coded(_))
+            && t.item.item_type != crate::meta::ITEM_TYPE_HVT1
+            && t.alpha.is_none()
+            && t.properties.transformative().next().is_none()
+            && t.properties.unsupported_essential().is_empty()
+            && t.properties.cexg().is_none()
+            && !is_multi_output_layered(t)
+            && t.properties
+                .ispe()
+                .is_some_and(|i| (i.width, i.height) == (tw, th))
+            && seen.insert(t.item.id)
+    });
+    plain.then_some((*g, tw, th, ops))
+}
+
+/// Decode `item_id` to its output image **band by band**: `sink`
+/// receives the image as horizontal bands, top to bottom — the row a
+/// band starts at and the band, each the full width of the image —
+/// whose planes, one after another, are byte for byte the planes
+/// [`decode_item`] returns in `frame`.
+///
+/// A `grid` of plain coded tiles (what a phone writes for a 12 MP or a
+/// 48 MP picture), as it is or under rotations and mirrors (`irot` /
+/// `imir` — a portrait shot), is decoded one band of tiles at a time —
+/// a tile row, or a tile column when the picture is shown turned a
+/// quarter — each composed, oriented and handed over before the next
+/// is decoded: the reader holds one band of tiles — plus the tiles in
+/// flight under a thread budget, which decodes the tiles of a band in
+/// parallel — instead of the whole picture, whatever its size. Any
+/// other item (a single coded picture, a grid with a clean aperture,
+/// an alpha plane or odd sizes, an overlay, …) is decoded whole and
+/// delivered as one band; [`BandedDecode::is_banded`] tells the two
+/// apart.
+///
+/// An error from `sink` stops the decode and is returned. A file that
+/// fails after some bands were delivered returns the error
+/// [`decode_item`] gives for it.
+pub fn decode_item_bands<D, F>(
+    file: &HeifFile<D>,
+    item_id: u32,
+    decoder: ItemDecoder<'_>,
+    mut sink: F,
+) -> Result<BandedDecode>
+where
+    D: AsRef<[u8]>,
+    F: FnMut(u32, HeifFrame) -> Result<()>,
+{
+    let node = build_graph(file, item_id)?;
+    let whole = |sink: &mut F| -> Result<BandedDecode> {
+        let img = decode_item(file, item_id, decoder)?;
+        let (width, height) = (img.frame.width, img.frame.height);
+        sink(0, img.frame)?;
+        Ok(BandedDecode {
+            width,
+            height,
+            bands: 1,
+            band_rows: height,
+        })
+    };
+    let Some((grid, tw, th, ops)) = band_plan(&node) else {
+        return whole(&mut sink);
+    };
+    // A band of the output is a row of tiles, or a column of them when
+    // the chain turns the picture a quarter; the first band is the
+    // first or the last of them.
+    let (columns, descending) = crate::compose::oriented_row_source(&ops);
+    let (cols, rows) = (usize::from(grid.columns), usize::from(grid.rows));
+    let (groups, step, extent) = if columns {
+        (cols, tw, grid.output_width)
+    } else {
+        (rows, th, grid.output_height)
+    };
+    if groups < 2 {
+        return whole(&mut sink);
+    }
+    let (width, height) = if columns {
+        (grid.output_height, grid.output_width)
+    } else {
+        (grid.output_width, grid.output_height)
+    };
+    let mut session = Session {
+        file,
+        decoder,
+        cache: HashMap::new(),
+        uses: HashMap::new(),
+        decodes: 0,
+        root_layers: Vec::new(),
+        tile_bases: HashMap::new(),
+    };
+    let mut format = None;
+    // The size and layout every tile of the grid shall have: the first
+    // decoded tile's (what the whole-picture canvas holds them to).
+    let mut shape: Option<(u32, u32, crate::image::Chroma, u8)> = None;
+    let mismatch = |k: usize| {
+        HeifError::invalid(format!(
+            "grid: the tiles of band {k} differ in size or layout from the first tile ({tw}x{th} announced)"
+        ))
+    };
+    let (mut bands, mut y) = (0, 0u32);
+    let order: Vec<usize> = if descending {
+        (0..groups).rev().collect()
+    } else {
+        (0..groups).collect()
+    };
+    let group = |k: usize| -> Vec<&ImageNode> {
+        if columns {
+            (0..rows).map(|r| &node.inputs[r * cols + k]).collect()
+        } else {
+            node.inputs[k * cols..(k + 1) * cols].iter().collect()
+        }
+    };
+    let shown = |k: &usize| (*k as u32).saturating_mul(step) < extent;
+    for k in order.iter().copied().filter(shown) {
+        let tiles = group(k);
+        session.count_decode(tiles.len())?;
+        let origin = k as u32 * step;
+        let thickness = step.min(extent - origin);
+        let part = if columns {
+            crate::derived::GridDescriptor::new(grid.rows, 1, thickness, grid.output_height)
+        } else {
+            crate::derived::GridDescriptor::new(1, grid.columns, grid.output_width, thickness)
+        };
+        let mut canvas = GridCanvas::with_reorientation(&part, &ops);
+        let mut jobs = Vec::with_capacity(tiles.len());
+        for (i, t) in tiles.iter().enumerate() {
+            jobs.push((i, session.decoder.prepare(file, t)?));
+        }
+        session.run_tile_jobs(jobs, &mut canvas)?;
+        let placed = canvas
+            .tile_shape()
+            .map(|(w, h, f)| (w, h, f.chroma, f.bit_depth));
+        if shape.is_some() && placed != shape {
+            return Err(mismatch(k));
+        }
+        shape = placed;
+        if format.is_none()
+            && !ops.is_empty()
+            && placed.is_some_and(|p| !matches!(p.2.shift(), (0, 0) | (1, 1)))
+        {
+            // A layout subsampled on one axis is promoted to 4:4:4 by a
+            // turn; the whole-picture path does that once, over the
+            // whole canvas.
+            return whole(&mut sink);
+        }
+        let band = canvas.finish()?;
+        if (band.width, band.height) != (width, thickness)
+            || band.format.has_alpha
+            || format.is_some_and(|f| f != band.format)
+        {
+            return Err(mismatch(k));
+        }
+        format = Some(band.format);
+        bands += 1;
+        sink(y, band)?;
+        y += thickness;
+    }
+    // Tiles past the canvas hold nothing that is shown; the
+    // whole-picture decode still decodes them and holds them to the
+    // first tile's size and layout, so a damaged or odd one is an
+    // error there — and here.
+    for k in order.iter().copied().filter(|k| !shown(k)) {
+        let tiles = group(k);
+        session.count_decode(tiles.len())?;
+        for t in tiles {
+            let f = session.decoder.decode_coded(file, t)?;
+            if shape != Some((f.width, f.height, f.format.chroma, f.format.bit_depth)) {
+                return Err(mismatch(k));
+            }
+        }
+    }
+    Ok(BandedDecode {
+        width,
+        height,
+        bands,
+        band_rows: step.min(extent),
+    })
+}
+
+/// [`decode_item_bands`] for the primary item (`pitm`).
+pub fn decode_primary_bands<D, F>(
+    file: &HeifFile<D>,
+    decoder: ItemDecoder<'_>,
+    sink: F,
+) -> Result<BandedDecode>
+where
+    D: AsRef<[u8]>,
+    F: FnMut(u32, HeifFrame) -> Result<()>,
+{
+    let id = file.primary_item()?.id;
+    decode_item_bands(file, id, decoder, sink)
+}
+
 /// Decode the primary item (`pitm`).
 pub fn decode_primary<D: AsRef<[u8]>>(
     file: &HeifFile<D>,

@@ -8,8 +8,9 @@
 //! protected items (ISO/IEC 23001-7 Amd 1: `ienc` / `iaux` / `auxi`
 //! under a toy block cipher, the strict and the compat reading),
 //! layered `lhv1` items with the base-layer fallback, predictively
-//! coded items, `decode_all_partial` against `decode_all_with`, and
-//! the partial decode under a thread budget against the serial one.
+//! coded items, `decode_all_partial` against `decode_all_with`, the
+//! partial decode under a thread budget against the serial one, and
+//! the band-by-band decode against the whole-picture one.
 //! The contract is "the call returns" plus those equalities.
 
 use libfuzzer_sys::fuzz_target;
@@ -44,10 +45,52 @@ fuzz_target!(|data: &[u8]| {
         .with_max_height(Some(512))
         .with_max_pixels(Some(1 << 16))
         .with_max_bytes(Some(1 << 18));
-    if let Ok(img) = oxideav_heif::decode_with(data, &opts) {
+    let whole = oxideav_heif::decode_with(data, &opts);
+    if let Ok(img) = &whole {
         let _ = img.validate();
         let _ = img.to_rgba8();
         let _ = img.to_rgb8();
+    }
+    // The band-by-band decode is the whole-picture decode cut in
+    // bands: same verdict (the whole decode may fall back to an `altr`
+    // alternative, the banded one decodes the item it was asked for),
+    // same bytes, at a serial and a threaded budget.
+    // An `altr` group lets the whole decode fall back to another item.
+    let alternatives = oxideav_heif::HeifFile::parse(data).is_ok_and(|f| {
+        f.meta()
+            .is_ok_and(|m| m.entity_groups.iter().any(|g| &g.grouping_type == b"altr"))
+    });
+    for threads in [1usize, 3] {
+        if alternatives {
+            break;
+        }
+        let opts = opts.clone().with_threads(Some(threads));
+        let mut planes: Vec<Vec<u8>> = Vec::new();
+        let mut rows = 0u32;
+        let banded = oxideav_heif::decode_bands_with(data, &opts, |y, band| {
+            assert_eq!(y, rows, "bands arrive in order, without gaps");
+            rows += band.height();
+            if planes.is_empty() {
+                planes = vec![Vec::new(); band.planes.len()];
+            }
+            assert_eq!(planes.len(), band.planes.len());
+            for (to, from) in planes.iter_mut().zip(&band.planes) {
+                to.extend_from_slice(&from.data);
+            }
+            Ok(())
+        });
+        if let (Ok(how), Ok(img)) = (&banded, &whole)
+            && (how.width, how.height) == (img.width(), img.height())
+            && planes.len() == img.planes.len()
+        {
+            assert_eq!(rows, img.height());
+            for (got, want) in planes.iter().zip(&img.planes) {
+                assert!(got == &want.data, "the bands are not the picture");
+            }
+        }
+        if banded.is_ok() {
+            assert!(whole.is_ok(), "bands decoded where the picture does not");
+        }
     }
     let _ = oxideav_heif::decode_rgba8(&data[..data.len().min(1 << 18)]);
     if let Ok(frames) = oxideav_heif::decode_all_with(data, &opts) {
@@ -80,10 +123,16 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(p.frames.len(), w.len());
         }
         Ok(p) => {
-            assert!(whole.is_err(), "decode_all succeeded where the partial decode skipped");
+            assert!(
+                whole.is_err(),
+                "decode_all succeeded where the partial decode skipped"
+            );
             assert!(!p.frames.is_empty());
         }
-        Err(_) => assert!(whole.is_err(), "the partial decode refused a file decode_all takes"),
+        Err(_) => assert!(
+            whole.is_err(),
+            "the partial decode refused a file decode_all takes"
+        ),
     }
     // The thread budget changes nothing: the entries of a collection
     // decoded as parallel jobs (and tiles on workers) give the frames
