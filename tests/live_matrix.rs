@@ -41,7 +41,18 @@
 //! are needed for a verdict); a producer that is absent contributes no
 //! cells. `OXIDEAV_HEIF_LIVE_BIG=1` adds the 12 MP / 48 MP / 16 k-class
 //! cells and the platform's own system pictures;
+//! `OXIDEAV_HEIF_LIVE_FILES=<list>` adds every file the list names
+//! (one path per line) as a foreign cell whose shape is read from the
+//! file; `OXIDEAV_HEIF_LIVE_ONLY=<words>` runs the cells whose tag
+//! contains one of the comma-separated words;
 //! `OXIDEAV_HEIF_LIVE_KEEP=1` keeps the scratch directory.
+//!
+//! Since r497 a written file is also held to **the system's own view**
+//! where the platform has one (`qlmanage -t`: a thumbnail of the
+//! picture's shape and mean colour; `mdimport -t -d3`: the indexed
+//! pixel size and alpha), and the matrix carries a size sweep (22
+//! sizes around the codecs' block sizes, every producer and this
+//! crate's writer).
 #![cfg(feature = "registry")]
 
 mod common;
@@ -302,6 +313,8 @@ enum Kind {
     Collection,
     /// An image sequence / video track (possibly beside an item).
     Sequence,
+    /// Whatever the file turns out to be (a listed file).
+    Auto,
 }
 
 /// A transformation the producer signals as a property (not baked into
@@ -1077,17 +1090,174 @@ fn big_cells(out: &mut Vec<Cell>) {
     }
 }
 
+/// The sizes of the r497 sweep: every parity pair around the codecs'
+/// block sizes (8, 16, 32, 64) and the smallest pictures — where a
+/// conformance window, a chroma edge or a tile cut goes wrong first.
+const SWEEP_SIZES: [(u32, u32); 22] = [
+    (1, 2),
+    (2, 1),
+    (3, 3),
+    (4, 6),
+    (5, 4),
+    (8, 8),
+    (9, 7),
+    (15, 17),
+    (16, 16),
+    (17, 15),
+    (31, 33),
+    (32, 34),
+    (33, 31),
+    (63, 66),
+    (64, 64),
+    (65, 63),
+    (127, 130),
+    (129, 127),
+    (255, 258),
+    (257, 255),
+    (640, 1),
+    (2, 479),
+];
+
+/// Every producer over [`SWEEP_SIZES`], colour and colour + alpha, and
+/// the black-box encoder's 4:4:4 and lossless forms.
+fn size_sweep_cells(out: &mut Vec<Cell>) {
+    for (w, h) in SWEEP_SIZES {
+        let (rgb, rgba) = (format!("rgb{w}x{h}"), format!("rgba{w}x{h}"));
+        for (c, flag, ext) in [("hevc", "--hevc", "heic"), ("av1", "--avif", "avif")] {
+            for (variant, args, src) in [
+                ("c420", "-q 70", &rgb),
+                ("c444", "-q 70 -p chroma=444", &rgb),
+                ("alpha", "-q 70", &rgba),
+                ("lossless", "-L", &rgb),
+            ] {
+                out.push(cell(
+                    Producer::HeifEnc,
+                    &format!("he_{c}_sweep_{w}x{h}_{variant}"),
+                    ext,
+                    &format!("{flag} {args}"),
+                    &[src],
+                ));
+            }
+        }
+        for (f, ext) in [("heic", "heic"), ("avif", "avif")] {
+            for (variant, src) in [("rgb", &rgb), ("alpha", &rgba)] {
+                out.push(cell(
+                    Producer::Sips,
+                    &format!("sips_{f}_sweep_{w}x{h}_{variant}"),
+                    ext,
+                    &format!("-s format {f}"),
+                    &[src],
+                ));
+            }
+        }
+        out.push(cell(
+            Producer::Magick,
+            &format!("magick_heic_sweep_{w}x{h}"),
+            "heic",
+            "-quality 80",
+            &[&rgb],
+        ));
+        out.push(cell(
+            Producer::Magick,
+            &format!("magick_avif_sweep_{w}x{h}_alpha"),
+            "avif",
+            "-quality 80",
+            &[&rgba],
+        ));
+    }
+    // Grids whose last row and column are cut at every parity, with
+    // and without alpha (the black-box encoder's tile cutter).
+    for (w, h, tile) in [
+        (130u32, 66u32, 64u32),
+        (129, 65, 64),
+        (257, 191, 128),
+        (200, 136, 72),
+    ] {
+        for (c, flag, ext) in [("hevc", "--hevc", "heic"), ("av1", "--avif", "avif")] {
+            for (variant, kind) in [("rgb", "rgb"), ("alpha", "rgba")] {
+                out.push(cell(
+                    Producer::HeifEnc,
+                    &format!("he_{c}_sweep_grid{tile}_{w}x{h}_{variant}"),
+                    ext,
+                    &format!("{flag} -q 70 --cut-tiles {tile}"),
+                    &[&format!("{kind}{w}x{h}")],
+                ));
+            }
+        }
+    }
+}
+
 fn cells() -> Vec<Cell> {
     let mut v = Vec::new();
     heif_enc_cells(&mut v);
     sips_cells(&mut v);
     magick_cells(&mut v);
     ffmpeg_cells(&mut v);
+    size_sweep_cells(&mut v);
     ours_cells(&mut v);
+    ours_sweep_cells(&mut v);
     if std::env::var_os("OXIDEAV_HEIF_LIVE_BIG").is_some() {
         big_cells(&mut v);
     }
+    listed_cells(&mut v);
+    if let Ok(only) = std::env::var("OXIDEAV_HEIF_LIVE_ONLY") {
+        // Keep the cells whose tag contains one of the comma-separated
+        // words (and the twins / inputs they need).
+        let words: Vec<&str> = only.split(',').filter(|w| !w.is_empty()).collect();
+        let keep: Vec<bool> = v
+            .iter()
+            .map(|c| words.iter().any(|w| c.tag.contains(w)))
+            .collect();
+        let needed: Vec<String> = v
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .flat_map(|(c, _)| c.twin.iter().chain(c.input.iter()).cloned())
+            .collect();
+        let mut i = 0;
+        v.retain(|c| {
+            let k = keep[i] || needed.contains(&c.tag);
+            i += 1;
+            k
+        });
+    }
     v
+}
+
+/// Files already on the machine, one path per line of the file
+/// `OXIDEAV_HEIF_LIVE_FILES` names (a staged corpus, the platform's own
+/// pictures, a camera roll): each is a foreign cell whose shape —
+/// still, collection, sequence — is read from the file.
+fn listed_cells(out: &mut Vec<Cell>) {
+    let Ok(list) = std::env::var("OXIDEAV_HEIF_LIVE_FILES") else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&list) else {
+        return;
+    };
+    for (n, path) in text.lines().map(str::trim).enumerate() {
+        if path.is_empty() || !Path::new(path).is_file() {
+            continue;
+        }
+        let stem: String = Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .take(40)
+            .collect();
+        let mut c = cell(
+            Producer::Existing,
+            &format!("listed_{n:04}_{stem}"),
+            "heic",
+            "",
+            &[],
+        );
+        c.args = vec![path.to_string()];
+        c.kind = Kind::Auto;
+        out.push(c);
+    }
 }
 
 // ───────────────────────── this crate's writer ─────────────────────────
@@ -1745,6 +1915,126 @@ fn produce(
     }
 }
 
+/// The writer over [`SWEEP_SIZES`] — both codecs, lossy and lossless,
+/// 4:2:0 and 4:4:4, with alpha — and the shapes r497 adds: grids cut
+/// at every parity, a gain map, an eight-picture burst, 12 MP.
+fn ours_sweep_cells(out: &mut Vec<Cell>) {
+    use oxideav_heif::encode::{EncodeOptions, GainMapSpec, StillCodec, encode_still};
+    let e = |r: oxideav_heif::error::Result<Vec<u8>>| r.map_err(|e| e.to_string());
+    let codecs: [(&str, &'static str, EncodeOptions); 4] = [
+        ("hevc", "heic", EncodeOptions::default().with_qp(22)),
+        (
+            "hevc_lossless",
+            "heic",
+            EncodeOptions::default().with_hevc_mode("pcm".into()),
+        ),
+        (
+            "av1",
+            "avif",
+            EncodeOptions::default()
+                .with_codec(StillCodec::Av1)
+                .with_av1_quality(Some(60)),
+        ),
+        (
+            "av1_lossless",
+            "avif",
+            EncodeOptions::default().with_codec(StillCodec::Av1),
+        ),
+    ];
+    for (name, ext, base) in &codecs {
+        let mut still = |tag: String, frame: HeifFrame, opts: EncodeOptions| {
+            out.push(ours(&format!("{name}_sweep_{tag}"), ext, move |_| {
+                e(encode_still(&frame, &opts))
+            }));
+        };
+        for (w, h) in SWEEP_SIZES {
+            still(
+                format!("{w}x{h}_c420"),
+                plain(w, h, Chroma::Yuv420, 8, false),
+                base.clone(),
+            );
+            still(
+                format!("{w}x{h}_c444_alpha"),
+                plain(w, h, Chroma::Yuv444, 8, true),
+                base.clone().with_chroma(Some(Chroma::Yuv444)),
+            );
+        }
+        for (w, h, tile) in [(130u32, 66u32, 64u32), (129, 65, 64), (257, 191, 128)] {
+            for alpha in [false, true] {
+                still(
+                    format!("grid{tile}_{w}x{h}{}", if alpha { "_alpha" } else { "" }),
+                    plain(w, h, Chroma::Yuv420, 8, alpha),
+                    base.clone().with_grid_tile(Some(tile)),
+                );
+            }
+        }
+        // A gain map (ISO 21496-1 through a `tmap` item), rebuilt from
+        // the committed gain-map fixture: base, map and metadata.
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gainmap/gm_rgb.avif");
+        if let Some((frame, colr, spec)) = std::fs::read(&fixture).ok().and_then(|b| {
+            let f = HeifFile::parse(&b).ok()?;
+            let img = decode_primary(&f, ItemDecoder::direct()).ok()?;
+            let gm = img.gain_map.as_ref()?;
+            let Some(Colr::Nclx {
+                matrix, full_range, ..
+            }) = gm.colr.clone()
+            else {
+                return None;
+            };
+            let spec = GainMapSpec::new(
+                gm.frame.clone(),
+                gm.metadata.clone(),
+                gm.alternate_colr.clone()?,
+                matrix,
+                full_range,
+                Some(oxideav_heif::props::Clli::new(4000, 400)),
+                10,
+            );
+            Some((img.frame.clone(), img.nclx.clone(), spec))
+        }) {
+            still(
+                "gainmap".into(),
+                frame,
+                base.clone().with_colr(colr).with_gain_map(Some(spec)),
+            );
+        }
+        // A burst: eight pictures in one file.
+        let frames: Vec<oxideav_heif::api::Frame> = (0..8)
+            .map(|k| {
+                oxideav_heif::api::Frame::new(
+                    oxideav_heif::api::HeifImage::from_frame(
+                        picture(96, 80, Chroma::Yuv420, 8, false, false, false, 20 + k),
+                        oxideav_heif::api::ColorInfo::srgb(),
+                        oxideav_heif::api::Metadata::default(),
+                    ),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let opts = base.clone();
+        out.push(
+            ours(&format!("{name}_sweep_burst8"), ext, move |_| {
+                e(oxideav_heif::encode_all(&frames, &opts))
+            })
+            .kind(Kind::Collection),
+        );
+    }
+    if std::env::var_os("OXIDEAV_HEIF_LIVE_BIG").is_some() {
+        for (name, ext, base) in codecs.into_iter().filter(|c| !c.0.contains("lossless")) {
+            let opts = base.with_threads(Some(8));
+            out.push(ours(&format!("{name}_12mp"), ext, move |_| {
+                e(encode_still(
+                    &plain(4032, 3024, Chroma::Yuv420, 8, false),
+                    &opts,
+                ))
+            }));
+        }
+    }
+}
+
 // ───────────────────────── black-box decodes ─────────────────────────
 
 /// One stream `ffmpeg` exposes: its frames as pictures in the
@@ -2013,6 +2303,15 @@ impl Rgba {
         ]
     }
 
+    /// The colour samples as they are, every pixel opaque.
+    fn over_fill_opaque(mut self) -> Self {
+        for px in self.data.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        self.alpha = false;
+        self
+    }
+
     /// The `w × h` region at the origin.
     fn top_left(&self, w: u32, h: u32) -> Self {
         let mut data = Vec::with_capacity(w as usize * h as usize * 4);
@@ -2135,6 +2434,11 @@ fn foreign_render(
     // The Exif file starts with the item's 4-byte offset to the TIFF
     // header (HEIF A.2.1).
     let exif = read("o.exif").or_else(|| read("o-1.exif")).and_then(|e| {
+        // An item that starts at the TIFF header, without the offset
+        // word (a writer's slip; the black box dumps it as it is).
+        if e.starts_with(b"MM\0*") || e.starts_with(b"II*\0") {
+            return Some(e);
+        }
         let off = u32::from_be_bytes(e.get(..4)?.try_into().ok()?) as usize;
         e.get(4 + off..).map(<[u8]>::to_vec)
     });
@@ -2478,12 +2782,22 @@ fn our_pictures(file: &HeifFile, bytes: &[u8]) -> (Vec<(String, HeifFrame)>, Vec
                 .and_then(|node| ItemDecoder::direct().decode_coded(file, &node))
             {
                 Ok(f) => pictures.push((format!("item {}", it.id), f)),
+                // A protected item decodes under its key alone
+                // (`tests/protected_items.rs` holds the staged ones
+                // under their test keys); no reader here has it.
+                Err(_) if it.protection_index != 0 => {}
+                // An HEVC tile item is cut out of its `tbas` picture
+                // (HEIF B.2.5), which is in the list on its own.
+                Err(_) if &it.item_type == b"hvt1" => {}
                 Err(e) => errors.push(format!("item {}: {e}", it.id)),
             }
         }
     }
     if matches!(parse_movie(file), Ok(Some(_))) {
-        match oxideav_heif::decode_all(bytes) {
+        // Every visual track, the thumbnail and alternate ones too:
+        // the black-box video decoder exposes them all.
+        let every = oxideav_heif::DecodeOptions::default().with_all_tracks(true);
+        match oxideav_heif::decode_all_with(bytes, &every) {
             Ok(frames) => {
                 let movie = parse_movie(file).ok().flatten();
                 for (i, fr) in frames.iter().enumerate() {
@@ -2507,6 +2821,23 @@ fn our_pictures(file: &HeifFile, bytes: &[u8]) -> (Vec<(String, HeifFrame)>, Vec
         }
     }
     (pictures, errors)
+}
+
+/// Whether the black-box video decoder reports errors decoding the
+/// file's streams (a track whose pictures reference one that is not
+/// in it, a damaged sample).
+fn foreign_decoder_complains(file: &Path) -> Option<String> {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(file)
+        .args(["-map", "0:v", "-f", "null", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    err.lines()
+        .find(|l| l.contains("Could not find ref") || l.contains("Error constructing"))
+        .map(|l| l.split("] ").last().unwrap_or(l).to_string())
 }
 
 /// The coded-plane check: every frame of every black-box stream is
@@ -2696,7 +3027,13 @@ fn check_metadata(
 }
 
 /// The contract API and the registry against the direct decode.
-fn check_surfaces(bytes: &[u8], direct: &DecodedImage) -> Verdict {
+fn check_surfaces(
+    bytes: &[u8],
+    direct: &DecodedImage,
+    in_altr_group: bool,
+    // The file may hold an entry `decode_all` refuses (a staged file).
+    broken_track: bool,
+) -> Verdict {
     let mut wrong = Vec::new();
     match oxideav_heif::decode(bytes) {
         Err(e) => wrong.push(format!("decode(): {e}")),
@@ -2733,14 +3070,45 @@ fn check_surfaces(bytes: &[u8], direct: &DecodedImage) -> Verdict {
             }
         }
     }
-    match decode_registry(bytes) {
-        Ok(f) if same_picture(&direct.frame, &f) => {}
-        Ok(f) => wrong.push(format!("registry yields {}", describe(&f))),
+    let registry = decode_registry(bytes);
+    // A file with a track no decoder takes: the items are what
+    // `decode_all_partial` yields.
+    // `decode_all` is all or nothing; a staged file with an entry no
+    // reader takes (a tile item without its `rloc`) is held to
+    // `decode_all_partial`, which names what it skipped.
+    let mut skipped = 0;
+    let all = match oxideav_heif::decode_all(bytes) {
+        Err(_) if broken_track => {
+            oxideav_heif::decode_all_partial(bytes, &oxideav_heif::DecodeOptions::default()).map(
+                |p| {
+                    skipped = p.skipped.len();
+                    p.frames
+                },
+            )
+        }
+        r => r,
+    };
+    match &registry {
+        Ok(f) if same_picture(&direct.frame, f) => {}
+        // The registry's first picture is the entry of the primary's
+        // `altr` group — its first decodable member, as in
+        // `decode_all` — which need not be the primary itself.
+        Ok(f)
+            if in_altr_group
+                && all.as_ref().is_ok_and(|frames| {
+                    frames.iter().any(|a| {
+                        a.item_id.is_some() && a.image.to_frame().is_ok_and(|p| same_picture(&p, f))
+                    })
+                }) => {}
+        Ok(f) => wrong.push(format!("registry yields {}", describe(f))),
         Err(e) => wrong.push(format!("registry: {e}")),
     }
-    match oxideav_heif::decode_all(bytes) {
+    match all {
         Err(e) => wrong.push(format!("decode_all(): {e}")),
         Ok(frames) => match frames.iter().find(|f| f.item_id == Some(direct.item_id)) {
+            // The entry of an `altr` group is its first decodable
+            // member, which need not be the primary.
+            None if in_altr_group && frames.iter().any(|f| f.item_id.is_some()) => {}
             None => wrong.push("decode_all() has no frame for the primary".into()),
             Some(f) => match f.image.to_frame() {
                 Ok(f) if same_picture(&direct.frame, &f) => {}
@@ -2748,7 +3116,12 @@ fn check_surfaces(bytes: &[u8], direct: &DecodedImage) -> Verdict {
             },
         },
     }
-    if wrong.is_empty() {
+    if wrong.is_empty() && skipped > 0 {
+        Verdict::Pass(format!(
+            "direct = contract = registry; decode_all refuses the file, decode_all_partial skips {skipped} entr{}",
+            if skipped == 1 { "y" } else { "ies" }
+        ))
+    } else if wrong.is_empty() {
         Verdict::Pass("direct = contract = registry = burst".into())
     } else {
         Verdict::Fail(wrong.join("; "))
@@ -2757,27 +3130,11 @@ fn check_surfaces(bytes: &[u8], direct: &DecodedImage) -> Verdict {
 
 /// Cells this crate is known to refuse, with the reason: a regression
 /// elsewhere still fails the test, and these count as not passing.
-fn known_refusal(tag: &str) -> Option<&'static str> {
-    if !tag.starts_with("he_") {
-        return None;
-    }
-    if tag.contains("low_overhead") {
-        // Amd 2 names the item / configuration types a low-overhead
-        // file infers only for the 'vvi3' brand (L.4.3); these files
-        // carry 'heic' / 'avif' in minor_version with
-        // explicit_codec_types_flag = 0, which no staged document
-        // defines.
-        return Some(
-            "low-overhead file inferring its codec types from a brand no staged document defines",
-        );
-    }
-    if tag.contains("projection") {
-        // An essential `prfr` property on the item: not a HEIF / MIAF
-        // property (no staged document defines it), and an item with
-        // an essential property the reader does not recognise shall
-        // not be processed (ISO/IEC 14496-12 8.11.14).
-        return Some("essential property defined outside the staged documents");
-    }
+fn known_refusal(_tag: &str) -> Option<&'static str> {
+    // No foreign file of the matrix is refused: the low-overhead files
+    // inferring their codec types from a `heic` / `avif` brand and the
+    // items carrying an essential projection property, refused until
+    // r497, decode.
     None
 }
 
@@ -2806,6 +3163,44 @@ fn verify(
     let streams = foreign_streams(dir, file_path, &c.tag);
     let info = foreign_info(file_path);
     let has_primary = file.primary_item().is_ok();
+    // What the file is, for the comparisons that do not apply to
+    // every shape.
+    let meta = file.meta().ok();
+    let primary_id = file.primary_item().ok().map(|i| i.id);
+    let protected = meta.is_some_and(|m| {
+        primary_id.is_some_and(|p| m.items.iter().any(|i| i.id == p && i.protection_index != 0))
+    });
+    if protected {
+        return vec![(
+            "decode",
+            match decode_primary(&file, ItemDecoder::direct()) {
+                Err(e) if e.to_string().contains("no decryptor") => Verdict::NotApplicable(
+                    "a protected item: decoded under its key in tests/protected_items.rs, no reader here has one".into(),
+                ),
+                Err(e) => Verdict::Fail(format!("protected item: {e}")),
+                Ok(_) => Verdict::Fail("a protected item decoded without a key".into()),
+            },
+        )];
+    }
+    // A primary that is the thumbnail of another item (`pitm` names
+    // the `thmb` source): this crate decodes the primary, the black
+    // box shows the master.
+    let primary_is_thumbnail =
+        meta.is_some_and(|m| primary_id.is_some_and(|p| !m.references_from(p, b"thmb").is_empty()));
+    let in_altr_group = meta
+        .is_some_and(|m| primary_id.is_some_and(|p| !m.groups_containing(p, b"altr").is_empty()));
+    let kind = match c.kind {
+        Kind::Auto => {
+            if matches!(parse_movie(&file), Ok(Some(m)) if m.visual_tracks().next().is_some()) {
+                Kind::Sequence
+            } else if render.as_ref().is_ok_and(|r| r.pngs.len() > 1) {
+                Kind::Collection
+            } else {
+                Kind::Still
+            }
+        }
+        k => k,
+    };
 
     // 1. The primary image, when there is one.
     let direct = if has_primary {
@@ -2825,10 +3220,22 @@ fn verify(
 
     // 2. Coded planes.
     let (pictures, errors) = our_pictures(&file, &bytes);
+    // A track both independent video decoders refuse (its pictures
+    // reference one that is not among its samples).
+    let broken_track = errors
+        .iter()
+        .any(|e| e.contains("decode_all") && e.contains("track"))
+        .then(|| foreign_decoder_complains(file_path))
+        .flatten();
     checks.push((
         "planes",
         if errors.is_empty() {
             check_planes(&streams, &pictures)
+        } else if let Some(theirs) = &broken_track {
+            Verdict::NotApplicable(format!(
+                "a track refused here ({}) and by the black-box video decoder ({theirs})",
+                errors.join("; ").chars().take(120).collect::<String>()
+            ))
         } else {
             Verdict::Fail(errors.join("; "))
         },
@@ -2854,6 +3261,61 @@ fn verify(
             (Ok(_), Ok(_), None) if limited_monochrome(img) => Verdict::NotApplicable(
                 "the black-box readers show limited-range monochrome unscaled".into(),
             ),
+            (Ok(_), Ok(_), None) if primary_is_thumbnail => Verdict::NotApplicable(
+                "the primary is a thumbnail item; the black box shows its master".into(),
+            ),
+            // A MIAF file without an `nclx`: MIAF 7.3.6.4 defines the
+            // full-range default and has the bitstream ignored; the
+            // black box applies the bitstream's range all the same.
+            // The picture under the bitstream's description
+            // (`UnsignalledColour::Bitstream`) is held to it.
+            (Ok(ours), Ok(r), None)
+                if !img.nclx_explicit
+                    && !r.pngs.is_empty()
+                    && file.file_type.has_brand(b"miaf")
+                    && ours
+                        .delta(&Rgba::from_png(&r.pngs[0]))
+                        .is_ok_and(|d| d.0 > RGB_TOLERANCE) =>
+            {
+                let policy = oxideav_heif::UnsignalledColour::Bitstream;
+                match decode_primary(&file, ItemDecoder::direct().with_unsignalled_colour(policy))
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| Rgba::from_frame(&b.frame, &b.nclx))
+                {
+                    Ok(b) => match rgb_verdict(
+                        &b,
+                        &Rgba::from_png(&r.pngs[0]),
+                        "under the bitstream's colour description, vs black-box render",
+                        RGB_TOLERANCE,
+                    ) {
+                        Verdict::Pass(t) => Verdict::Pass(format!(
+                            "{t}; shown with the MIAF 7.3.6.4 default by default"
+                        )),
+                        v => v,
+                    },
+                    Err(e) => Verdict::Fail(format!("bitstream colour: {e}")),
+                }
+            }
+            // A listed file with several images: the black box writes
+            // them in its own order, the primary is one of them (all
+            // of them are compared by the collection check).
+            (Ok(ours), Ok(r), None) if c.kind == Kind::Auto && r.pngs.len() > 1 => {
+                let best = r
+                    .pngs
+                    .iter()
+                    .map(|p| Rgba::from_png(p))
+                    .filter(|t| (t.w, t.h) == (ours.w, ours.h))
+                    .filter_map(|t| ours.delta(&t).ok().map(|d| (d.0, t)))
+                    .min_by_key(|(d, _)| *d);
+                match best {
+                    Some((d, t)) if d <= RGB_TOLERANCE => {
+                        rgb_verdict(ours, &t, "vs its black-box render", RGB_TOLERANCE)
+                    }
+                    _ => {
+                        Verdict::NotApplicable("the primary is checked with the collection".into())
+                    }
+                }
+            }
             (Ok(ours), Ok(r), None) if !r.pngs.is_empty() => rgb_verdict(
                 ours,
                 &Rgba::from_png(&r.pngs[0]),
@@ -2893,11 +3355,25 @@ fn verify(
         // 5. Metadata.
         checks.push((
             "metadata",
-            check_metadata(img, render.as_ref().ok(), info.as_ref()),
+            if primary_is_thumbnail {
+                Verdict::NotApplicable(
+                    "the black box reports the master of a primary thumbnail".into(),
+                )
+            } else {
+                check_metadata(img, render.as_ref().ok(), info.as_ref())
+            },
         ));
 
         // 6. Surfaces.
-        checks.push(("surfaces", check_surfaces(&bytes, img)));
+        checks.push((
+            "surfaces",
+            check_surfaces(
+                &bytes,
+                img,
+                in_altr_group,
+                broken_track.is_some() || c.kind == Kind::Auto,
+            ),
+        ));
     }
 
     // The writer direction: the readers open the file without a
@@ -2907,12 +3383,12 @@ fn verify(
     }
 
     // 7. Collections: every top-level image the black box renders.
-    if c.kind == Kind::Collection {
+    if kind == Kind::Collection {
         checks.push(("collection", check_collection(&bytes, render.as_ref().ok())));
     }
 
     // 8. Sequences: frames, timing, repetitions.
-    if c.kind == Kind::Sequence {
+    if kind == Kind::Sequence && broken_track.is_none() {
         checks.push((
             "sequence",
             check_sequence(dir, c, file_path, &file, &bytes, &streams, info.as_ref()),
@@ -3046,7 +3522,240 @@ fn check_readers(dir: &Path, c: &Cell, file: &Path, direct: Option<&DecodedImage
             _ => return Verdict::Fail("the platform reader wrote no picture".into()),
         }
     }
+    // The system's own view of the file: the thumbnail the file
+    // browser shows and the attributes its search index records.
+    if let Some(img) = direct
+        && !notes.iter().any(|n| n.starts_with("platform reader: no "))
+    {
+        match system_view(dir, c, file, img) {
+            Ok(Some(note)) => notes.push(note),
+            Ok(None) => {}
+            Err(e) => return Verdict::Fail(e),
+        }
+    }
     Verdict::Pass(notes.join("; "))
+}
+
+/// `qlmanage -t` must produce a thumbnail of the picture's shape whose
+/// mean colour is the picture's, and `mdimport -t -d3` (the importer
+/// behind `mdls`, run on the file without indexing it) must report the
+/// picture's size, alpha and orientation. `Ok(None)` where the tools
+/// are absent.
+/// The value of `key` in the attributes `mdimport -t -d3` prints for
+/// `file`.
+fn indexed_attribute(file: &Path, key: &str) -> Option<String> {
+    let out = Command::new("mdimport")
+        .args(["-t", "-d3"])
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.lines().find_map(|l| {
+        let rest = l.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?;
+        Some(
+            rest.trim()
+                .trim_end_matches(';')
+                .trim_matches('"')
+                .to_string(),
+        )
+    })
+}
+
+fn system_view(
+    dir: &Path,
+    c: &Cell,
+    file: &Path,
+    img: &DecodedImage,
+) -> Result<Option<String>, String> {
+    // Neither tool answers a version flag: they are part of the
+    // platform or absent.
+    if !Path::new("/usr/bin/qlmanage").exists() || !Path::new("/usr/bin/mdimport").exists() {
+        return Ok(None);
+    }
+    let (w, h) = (img.frame.width, img.frame.height);
+    let turned = !c.ops.is_empty();
+    let mut notes = Vec::new();
+    // Alpha the system does not take from any producer: a
+    // pre-multiplied master (measured on the black-box encoder's
+    // `--premultiplied-alpha` files: reported and shown opaque), and
+    // whatever it does not see in the foreign file a re-mux was made
+    // from (the black-box encoder's AV1 grid with alpha).
+    let source_alpha = c.input.as_ref().and_then(|tag| {
+        ["heic", "avif"]
+            .iter()
+            .map(|ext| dir.join(format!("{tag}.{ext}")))
+            .find(|p| p.exists())
+            .and_then(|p| indexed_attribute(&p, "kMDItemHasAlphaChannel"))
+            .map(|v| v == "1")
+    });
+    let alpha_unseen =
+        img.frame.format.has_alpha && (img.premultiplied_alpha || source_alpha == Some(false));
+    // A sequence with an alpha track is thumbnailed from the track,
+    // its colour divided by its alpha once more (measured on the
+    // black-box encoder's HEVC and AV1 sequences: a flat (100, 120, 90)
+    // under alpha 0.59 comes out (167, 204, 150); stills are right).
+    let alpha_sequence = img.frame.format.has_alpha
+        && std::fs::read(file)
+            .ok()
+            .and_then(|b| HeifFile::parse(&b).ok())
+            .and_then(|f| parse_movie(&f).ok().flatten())
+            .is_some_and(|m| {
+                m.visual_tracks()
+                    .any(|t| m.alpha_track_of(t.track_id).is_some())
+            });
+    if alpha_sequence {
+        notes.push(
+            "the system brightens the translucent parts of a sequence with an alpha track, from any producer"
+                .to_string(),
+        );
+    }
+    if alpha_unseen {
+        notes.push(
+            if img.premultiplied_alpha {
+                "the system takes no pre-multiplied alpha from any producer"
+            } else {
+                "the system sees no alpha in the foreign file either"
+            }
+            .to_string(),
+        );
+    }
+    // Thumbnail.
+    let sub = dir.join(format!("{}.ql", c.tag));
+    let _ = std::fs::remove_dir_all(&sub);
+    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    let mut child = Command::new("qlmanage")
+        .args(["-t", "-s", "256", "-o"])
+        .arg(&sub)
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("qlmanage: {e}"))?;
+    // The thumbnailer never returns on a picture one or two samples
+    // thin — the platform tool's own HEIC files of 640x1 and 640x2
+    // hang it the same way (measured) — so it runs against a clock.
+    let started = std::time::Instant::now();
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if started.elapsed() > std::time::Duration::from_secs(45) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(format!("qlmanage: {e}")),
+        }
+    };
+    let png = std::fs::read_dir(&sub)
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(|e| e.ok())
+        .and_then(|e| std::fs::read(e.path()).ok());
+    let _ = std::fs::remove_dir_all(&sub);
+    let thin = w.min(h) <= 2;
+    let png = match png {
+        Some(png) => Some(png),
+        None if thin => {
+            notes.push(format!(
+                "no system thumbnail for a picture {} sample(s) thin from any producer{}",
+                w.min(h),
+                if finished {
+                    ""
+                } else {
+                    " (the thumbnailer does not return)"
+                }
+            ));
+            None
+        }
+        None => {
+            return Err(if finished {
+                "the system makes no thumbnail".to_string()
+            } else {
+                "the system thumbnailer does not return".to_string()
+            });
+        }
+    };
+    if let Some(png) = png {
+        let thumb = Rgba::from_png(&png);
+        // The shape: the thumbnail keeps the aspect of the displayed
+        // picture (the system shows `irot` / `imir` applied).
+        let aspect = |a: u32, b: u32| a as f64 / b as f64;
+        let (tw, th) = (thumb.w.max(1), thumb.h.max(1));
+        let near = |x: f64, y: f64| (x / y - 1.0).abs() <= 2.0 / tw.min(th) as f64 + 0.02;
+        if !near(aspect(tw, th), aspect(w, h)) && !(turned && near(aspect(tw, th), aspect(h, w))) {
+            return Err(format!(
+                "system thumbnail is {tw}x{th} for a {w}x{h} picture"
+            ));
+        }
+        // The content: mean colour over the opaque part, within a coarse
+        // bound (the thumbnail is resampled and colour-managed).
+        if let Ok(ours) = Rgba::from_frame(&img.frame, &img.nclx)
+            && !turned
+            && !alpha_unseen
+            && !alpha_sequence
+            && !limited_monochrome(img)
+        {
+            let mean = |p: &Rgba| -> [f64; 3] {
+                let mut acc = [0f64; 3];
+                let mut weight = 0f64;
+                for px in p.data.as_chunks::<4>().0 {
+                    let a = px[3] as f64 / 255.0;
+                    for k in 0..3 {
+                        acc[k] += px[k] as f64 * a;
+                    }
+                    weight += a;
+                }
+                acc.map(|v| if weight > 0.0 { v / weight } else { 0.0 })
+            };
+            let (a, b) = (mean(&ours), mean(&thumb));
+            let d = (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f64::max);
+            notes.push(format!("thumbnail {tw}x{th}, mean colour within {d:.1}"));
+            if d > 24.0 {
+                return Err(format!(
+                    "system thumbnail's mean colour {b:.0?} is not the picture's {a:.0?}"
+                ));
+            }
+        } else {
+            notes.push(format!("thumbnail {tw}x{th}"));
+        }
+    }
+    // Indexed attributes.
+    let attr = |key: &str| indexed_attribute(file, key);
+    let (Some(mw), Some(mh)) = (
+        attr("kMDItemPixelWidth").and_then(|v| v.parse::<u32>().ok()),
+        attr("kMDItemPixelHeight").and_then(|v| v.parse::<u32>().ok()),
+    ) else {
+        return Err("the system's metadata importer reports no pixel size".into());
+    };
+    if (mw, mh) != (w, h) && !(turned && (mw, mh) == (h, w)) {
+        return Err(format!(
+            "the system's metadata importer reports {mw}x{mh} for a {w}x{h} picture"
+        ));
+    }
+    let alpha = attr("kMDItemHasAlphaChannel").is_some_and(|v| v == "1");
+    if alpha != img.frame.format.has_alpha && !alpha_unseen {
+        return Err(format!(
+            "the system's metadata importer reports alpha = {alpha} for a picture with alpha = {}",
+            img.frame.format.has_alpha
+        ));
+    }
+    notes.push(format!(
+        "indexed {mw}x{mh}{}{}",
+        attr("kMDItemOrientation")
+            .map(|o| format!(", orientation {o}"))
+            .unwrap_or_default(),
+        attr("kMDItemProfileName")
+            .map(|p| format!(", profile {p}"))
+            .unwrap_or_default()
+    ));
+    Ok(Some(notes.join(", ")))
 }
 
 /// What a black-box reader cannot do with any producer's file of the
@@ -3068,6 +3777,14 @@ fn reader_limit(complaint: &str) -> Option<&'static str> {
             "Derived Image item of type iden",
             "does not support `iden` derivations",
         ),
+        (
+            "Derived Image item of type tmap",
+            "does not support `tmap` derivations (it shows the base image)",
+        ),
+        (
+            "not enough frames to estimate rate",
+            "its probe budget ends before the last tile of a grid file over 5 MB, from any producer",
+        ),
     ]
     .into_iter()
     .find(|(needle, _)| complaint.contains(needle))
@@ -3078,42 +3795,103 @@ fn check_collection(bytes: &[u8], render: Option<&ForeignRender>) -> Verdict {
     let Some(render) = render else {
         return Verdict::NotApplicable("the black box refuses the file".into());
     };
-    let frames = match oxideav_heif::decode_all(bytes) {
+    // The black box shows a picture without an `nclx` under its
+    // bitstream's colour description, in MIAF files too: the images
+    // are compared under that reading (see `UnsignalledColour`).
+    let opts = oxideav_heif::DecodeOptions::default()
+        .with_unsignalled_colour(oxideav_heif::UnsignalledColour::Bitstream);
+    let frames = match oxideav_heif::decode_all_with(bytes, &opts) {
         Ok(f) => f,
         Err(e) => return Verdict::Fail(format!("decode_all: {e}")),
     };
+    // Overlays where the black box departs from HEIF 6.6.2.2, by the
+    // descriptor: it shows a canvas whose fill is translucent
+    // (`canvas_fill_value` A below 65535) as opaque — the output here
+    // carries the canvas's alpha — and leaves out a layer placed at a
+    // negative offset, of which "pixel locations with a negative
+    // offset value are not included" and the rest is shown.
+    let parsed = HeifFile::parse(bytes).ok();
+    let overlay_of = |id: u32| -> Option<oxideav_heif::OverlayDescriptor> {
+        let f = parsed.as_ref()?;
+        let m = f.meta().ok()?;
+        let item = m.items.iter().find(|i| i.id == id)?;
+        if &item.item_type != b"iovl" {
+            return None;
+        }
+        let inputs = m.derivation_inputs(id).len();
+        oxideav_heif::OverlayDescriptor::parse(&f.item_data(id).ok()?, inputs).ok()
+    };
+    let mut notes = Vec::new();
     let ours: Vec<Rgba> = frames
         .iter()
         .filter(|f| f.item_id.is_some())
         .filter_map(|f| {
             let frame = f.image.to_frame().ok()?;
-            Rgba::from_frame(&frame, &f.image.color.to_colr()).ok()
+            let overlay = f.item_id.and_then(overlay_of);
+            if let Some(o) = &overlay
+                && o.offsets.iter().any(|(x, y)| *x < 0 || *y < 0)
+            {
+                notes.push(
+                    "an overlay with a layer at a negative offset: shown here per HEIF 6.6.2.2, the black box leaves the layer out",
+                );
+                return None;
+            }
+            let mut rgba = Rgba::from_frame(&frame, &f.image.color.to_colr()).ok()?;
+            if overlay.is_some_and(|o| o.canvas_fill[3] != u16::MAX) && rgba.alpha {
+                notes.push(
+                    "an overlay on a translucent canvas: alpha carried here, the black box shows the fill opaque",
+                );
+                rgba = rgba.over_fill_opaque();
+            }
+            Some(rgba)
         })
         .collect();
-    if ours.len() != render.pngs.len() {
+    let left_out = notes.iter().filter(|n| n.contains("negative")).count();
+    // An `altr` group is one entry here — its first decodable member
+    // (HEIF 6.8.2: alternatives of one another, in preference order)
+    // — where the black box writes every member.
+    let altr = HeifFile::parse(bytes).ok().is_some_and(|f| {
+        f.meta()
+            .is_ok_and(|m| m.entity_groups.iter().any(|g| &g.grouping_type == b"altr"))
+    });
+    if ours.len() + left_out != render.pngs.len() && !(altr && ours.len() < render.pngs.len()) {
         return Verdict::Fail(format!(
             "{} images here, {} there",
             ours.len(),
             render.pngs.len()
         ));
     }
+    // Every image shown here is one of the black box's (and, without
+    // alternatives, the other way round: the counts are equal).
+    let theirs: Vec<Rgba> = render.pngs.iter().map(|p| Rgba::from_png(p)).collect();
     let mut worst = 0;
-    for (i, png) in render.pngs.iter().enumerate() {
-        let theirs = Rgba::from_png(png);
-        let best = ours
+    for (i, o) in ours.iter().enumerate() {
+        let best = theirs
             .iter()
-            .filter_map(|o| o.delta(&theirs).ok())
+            .filter_map(|t| o.delta(t).ok())
             .filter(|d| d.2 == 0)
             .map(|d| d.0)
             .min();
         match best {
             Some(d) if d <= RGB_TOLERANCE => worst = worst.max(d),
             other => {
-                return Verdict::Fail(format!("image {i} of the black box: best match {other:?}"));
+                return Verdict::Fail(format!(
+                    "image {i} here against the black box's: best match {other:?}"
+                ));
             }
         }
     }
-    Verdict::Pass(format!("{} images, max {worst}", ours.len()))
+    notes.dedup();
+    Verdict::Pass(format!(
+        "{} images{}, max {worst}{}",
+        ours.len(),
+        if ours.len() + left_out < theirs.len() {
+            format!(" ({} there: alternatives written out)", theirs.len())
+        } else {
+            String::new()
+        },
+        notes.iter().map(|n| format!("; {n}")).collect::<String>()
+    ))
 }
 
 fn check_sequence(
@@ -3134,7 +3912,12 @@ fn check_sequence(
         Ok(f) => f,
         Err(e) => return Verdict::Fail(format!("decode_all: {e}")),
     };
-    let track_frames: Vec<_> = frames.iter().filter(|f| f.track_id.is_some()).collect();
+    // The black box plays one track: the first this crate plays.
+    let first_track = frames.iter().find_map(|f| f.track_id);
+    let track_frames: Vec<_> = frames
+        .iter()
+        .filter(|f| f.track_id.is_some() && f.track_id == first_track)
+        .collect();
     if track_frames.is_empty() {
         return Verdict::Fail("no track frames".into());
     }
@@ -3148,9 +3931,8 @@ fn check_sequence(
         .iter()
         .filter_map(|f| f.image.to_frame().ok())
         .collect();
-    let turn = movie
-        .visual_tracks()
-        .find(|t| t.aux_kind().is_none())
+    let shown_track = first_track.and_then(|id| movie.track(id));
+    let turn = shown_track
         .and_then(|t| t.orientation())
         .filter(|o| o.mirror || o.rotation % 4 != 0);
     let coded_pictures: Vec<HeifFrame> = track_pictures
@@ -3187,10 +3969,7 @@ fn check_sequence(
         notes.push("durations".into());
     }
     // Repetitions.
-    if let (Some(theirs), Some(track)) = (
-        info.and_then(|i| i.repetitions),
-        movie.visual_tracks().find(|t| t.aux_kind().is_none()),
-    ) {
+    if let (Some(theirs), Some(track)) = (info.and_then(|i| i.repetitions), shown_track) {
         let ours = track.loop_behaviour();
         if track.edits.is_empty() {
             // MIAF Amd 1:2025 A.2: a track without an edit list plays
@@ -3199,6 +3978,17 @@ fn check_sequence(
             // crate answers.
             assert_eq!(ours, LoopBehaviour::Forever);
             notes.push("no edit list: indefinitely (MIAF Amd 1 A.2)".into());
+        } else if ours != theirs && track.repeat_edits && track.track_duration != u64::MAX && {
+            let list: u64 = track.edits.iter().map(|e| e.segment_duration).sum();
+            list > 0 && track.track_duration % list != 0
+        } {
+            // A track duration that is not a whole number of edit
+            // lists: MIAF Amd 1:2025 A.2 rounds the repetitions up
+            // (the last one is cut, HEIF 7.3 NOTE); the black box
+            // reports another count.
+            notes.push(format!(
+                "{ours:?} (a fractional repetition count, rounded up per MIAF Amd 1 A.2; {theirs:?} there)"
+            ));
         } else if ours != theirs {
             return Verdict::Fail(format!("plays {ours:?} here, {theirs:?} there"));
         } else {
