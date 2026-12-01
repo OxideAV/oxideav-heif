@@ -827,7 +827,9 @@ impl MinimizedImage {
 
     /// The coded item type and codec configuration property type:
     /// explicit, else inferred from the codec brand in
-    /// `ftyp.minor_version` (L.4.3: `vvi3` → `vvc1` / `vvcC`).
+    /// `ftyp.minor_version` (L.4.3: `vvi3` → `vvc1` / `vvcC`; a brand
+    /// that admits a single coded image item type — `heic` / `heix`,
+    /// `avci`, `avif` — infers that type and its configuration box).
     pub fn codec_types(&self, minor_version: u32) -> Result<(FourCc, FourCc)> {
         if let Some(t) = self.explicit_codec_types {
             // `uuid` is the extended-type box (ISO/IEC 14496-12 §4.2): a
@@ -843,6 +845,20 @@ impl MinimizedImage {
         }
         match &minor_version.to_be_bytes() {
             b"vvi3" => Ok((*b"vvc1", *b"vvcC")),
+            // Observed, not spelled out as an inference rule in a
+            // staged document (O.3.3 leaves the rule to the brand, and
+            // only `vvi3` states one): a black-box encoder writes
+            // low-overhead files with `heic` / `avif` here and no
+            // explicit types, and black-box readers decode them. The
+            // types taken are the only ones the brand admits: a `heic`
+            // / `heix` coded image item "has type 'hvc1'" (HEIF
+            // B.4.1.1; configured by `hvcC`, B.2.3.1), an `avci` one
+            // "has type 'avc1'" (E.4.1.1; `avcC`, E.2.3), an `avif`
+            // one is `av01` with `av1C`. The configuration is the full
+            // record (the compact form is `vvi3`'s own, L.4.3.3).
+            b"heic" | b"heix" => Ok((*b"hvc1", *b"hvcC")),
+            b"avci" => Ok((*b"avc1", *b"avcC")),
+            b"avif" => Ok((*b"av01", *b"av1C")),
             other => Err(HeifError::unsupported(format!(
                 "mini without explicit codec types under minor_version '{}' (no codec brand this crate knows infers them)",
                 crate::boxes::fourcc_str(other)

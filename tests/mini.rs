@@ -173,6 +173,51 @@ fn native_alpha_declaration_expands_and_decodes_the_colour_picture() {
     assert_eq!((info.width, info.height), (64, 48));
 }
 
+/// A low-overhead file without explicit codec types under a brand that
+/// admits one coded image item type decodes as that type: `heic` /
+/// `heix` infer `hvc1` + `hvcC` (HEIF B.4.1.1), `avif` infers `av01` +
+/// `av1C` (the files a black-box encoder writes with `--mini`, which
+/// black-box readers take as such). The equivalent file's major brand
+/// is the brand `minor_version` carried (O.2.1.2). A brand that names
+/// no single item type is still refused.
+#[test]
+fn codec_types_inferred_from_a_single_codec_brand() {
+    for (codec, brands) in [
+        (StillCodec::Hevc, &[*b"heic", *b"heix"][..]),
+        (StillCodec::Av1, &[*b"avif"][..]),
+    ] {
+        let frame = picture(64, 48, Chroma::Yuv420, 8).with_alpha_plane(&alpha_plane(64, 48));
+        let frame = frame.unwrap();
+        let opts = EncodeOptions::default().with_codec(codec);
+        let explicit = encode_still_minimized(&frame, &opts).unwrap();
+        let ef = HeifFile::parse(&explicit).unwrap();
+        let want = decode_primary(&ef, ItemDecoder::direct()).unwrap();
+        let mut m = ef.minimized.clone().expect("mini parsed");
+        assert!(m.explicit_codec_types.is_some());
+        m.explicit_codec_types = None;
+        for brand in brands {
+            let bytes = m.to_file_with_minor(u32::from_be_bytes(*brand)).unwrap();
+            assert!(bytes.len() < explicit.len(), "the types are not in the box");
+            let f = HeifFile::parse(&bytes).unwrap();
+            assert_eq!(&f.file_type.major_brand, brand);
+            let got = decode_primary(&f, ItemDecoder::direct()).unwrap();
+            assert_eq!(got.frame, want.frame, "{brand:?}");
+            assert!(got.frame.format.has_alpha);
+            let img = oxideav_heif::decode(&bytes).unwrap();
+            assert_eq!((img.width(), img.height()), (64, 48));
+        }
+        for brand in [*b"mif1", *b"msf1", *b"zzzz"] {
+            assert!(m.to_file_with_minor(u32::from_be_bytes(brand)).is_err());
+            // Hand-made: the same box under a brand that infers nothing.
+            let mut bytes = m.to_file_with_minor(u32::from_be_bytes(*b"heic")).unwrap();
+            bytes[12..16].copy_from_slice(&brand);
+            let refused = HeifFile::parse(&bytes)
+                .and_then(|f| decode_primary(&f, ItemDecoder::direct()).map(|_| ()));
+            assert!(refused.is_err(), "{brand:?} infers no codec types");
+        }
+    }
+}
+
 /// A gain map (AV1, single-channel map) travels through the box as the
 /// fixed item 3 / 4 pair with the altr group, and reads back with the
 /// same metadata and alternate colour.
