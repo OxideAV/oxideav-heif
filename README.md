@@ -433,7 +433,13 @@ not an IRAP picture instead of decoding it from its access unit —
 `ItemDecoder::with_irap_layers_only`, the `"heif"` decoder's
 `irap_layers_only` option), `threads`
 (grid tiles decode in parallel; output identical for every budget),
-`reference_white_nits`.
+`reference_white_nits`, `unsignalled_colour` (the colour description
+of a picture without an `nclx`: see *Metadata and colour*),
+`all_tracks` (`decode_all` yields every visual track; by default a
+thumbnail image sequence track — HEIF §7.5.2 — is left out and one
+track of an alternate group is played, the image sequence over a
+video track). `decode_bands_with` takes the same options and delivers
+the picture band by band (*Decoding in bands*).
 
 `EncodeOptions` (`Default` + `with_*`; the defaults are the production
 settings, see *Production defaults*): `codec` (`Hevc` / `Av1` /
@@ -570,10 +576,27 @@ both paths (`tests/sequence.rs`, `tests/mux.rs`).
 
 
 `HeifImage::color` is a `ColorInfo { range, primaries, transfer,
-matrix }` (H.273 code points) filled from the item's `colr` `nclx`, or
-the MIAF §7.3.6.4 default when the file signals none — BT.709
-primaries (1), sRGB transfer (13), BT.601 matrix (6), full range; an
-ICC-only `colr` reads as that default too. On encode the image's
+matrix }` (H.273 code points) filled from the item's `colr` `nclx`.
+An item **without one** (an ICC-only `colr` included) is described by
+`DecodeOptions::unsignalled_colour` (r497), because two documents
+answer and they differ:
+
+| `UnsignalledColour` | A MIAF file (`miaf` brand) | Any other file |
+|---|---|---|
+| `Standard` (the default) | the MIAF §7.3.6.4 default — BT.709 primaries (1), sRGB transfer (13), BT.601 matrix (6), **full range**; the bitstream is ignored (its NOTE 1) | what the bitstream says of itself (ISO/IEC 14496-12 §12.1.5.1: the box takes precedence over the bitstream, which therefore stands without one); code points it leaves unspecified from the MIAF default; an HEVC / AVC bitstream that names no range is **limited range** (the flag is inferred as 0, H.265 E.3.1 / H.264 E.2.1) |
+| `Bitstream` | the bitstream's description, as in the right-hand column | the same |
+| `MiafDefault` | the MIAF default | the MIAF default (what this crate did for every file before r497) |
+
+The black-box readers on this machine apply the bitstream's range in
+MIAF files too; `Bitstream` gives their picture (within the rounding
+bound of the live matrix on every staged file). The description is
+read from the decoder configuration without decoding a picture (an
+`av1C` that does not carry its sequence header costs one decode);
+`decode`, `decode_all` and the band decode follow the option, `info`
+and the registry demuxer's stream parameters answer with `Standard`.
+Tracks have no MIAF
+default (§7.3.6.4 is about image items): a sample entry without a
+`colr` is described by its bitstream under every setting. On encode the image's
 colour is the `colr` written, with code points left unspecified (2)
 filled from `EncodeOptions::colr`; for RGB sources (packed or `Gbrp*`)
 the matrix always comes from `EncodeOptions::colr`, since the image's
@@ -612,11 +635,78 @@ function returns `HeifError` on hostile input, never panics
 targets cover `probe` / `info` (standalone) and `decode` / `decode_all`
 (registry).
 
+### Hostile and damaged files (r497)
+
+`tests/robustness.rs` (no tool, runs on CI) damages every committed
+fixture and four files written on the spot (HEVC and AV1: a grid with
+alpha and a thumbnail, a low-overhead file with alpha) and puts each
+damaged file through every reading surface — `probe`, `info`, the MIAF
+checks, the movie parser, `decode_with` and `decode_all_with` under a
+2²² pixel budget, the same at three workers, the registry probe /
+demuxer / decoder of every stream:
+
+| Damage | Files made |
+|---|---|
+| cut at **every box boundary** of the tree (box start, header end, box end, one byte to either side of each, inside every header) — `ftyp`, `meta` and everything under it, `moov` down to the sample tables | 10 552 from 60 files; 3 still decode (the cut fell after the primary's data) |
+| every box's size field over-written: 0, 1, 7, 8, size ∓ 1, size + 4096, 2³¹ − 1, 2³² − 1 | 10 575 |
+| reference loops: a grid that is its own tile (one tile, every tile), an auxiliary / thumbnail of itself, an auxiliary pointing back at its master | each named as a cycle error |
+| every `ispe` declaring 65 535², 2³¹ × 2³¹, (2³² − 1)² over a few hundred bytes of data; grid descriptors of 256 × 256 tiles and a 65 535-wide canvas | the hostile sizes are refused (no picture over the pixel budget comes out), the descriptors are a clean error or a picture within it |
+| the first 24 bytes of `iinf`, `iloc`, `ipma`, `pitm`, `iref`, `ipco` (versions, flags, entry counts, field widths) set to 0x00 / 0x7F / 0xFF | ≈ 1 500 |
+
+The assertions are the same for every one of them: the call returns
+(an image or a typed error, never a panic), in bounded time, what
+comes out is within the pixel budget it was given and passes
+`HeifImage::validate`, and a thread budget changes neither the verdict
+nor the bytes.
+
 ---
 
 The rest of this README is the HEIF-specific material: what the
 container layer implements, how it scores against the staged corpus
 and real-world producers, and the production defaults.
+
+## Production status (r497)
+
+Measured on this machine, both directions (the sections below carry
+the method and the numbers): every foreign file of the live matrix is
+read — the generated cells of four producers, the staged conformance /
+fixture / device corpus, 418 of the platform's own pictures — with
+coded planes bit-exact and the displayed picture within 2 codes of the
+black-box image decoder; every file this crate's writer makes is read
+back by the three command-line readers, opened by the platform reader
+and treated by the system as an ordinary photo. Hostile and damaged
+files are a clean error on every surface. 12 MP and 48 MP phone
+pictures decode inside stated time and memory budgets, with a
+band-by-band path that holds a 48 MP viewer to 32 MiB.
+
+What still stands between this crate and unattended production use:
+
+* **Three reader behaviours follow observation, not the letter of a
+  staged document**, each isolated in its own commit: a decoder
+  configuration / `auxC` associated after a transformative property
+  (HEIF §6.5.1 says to ignore it; a fifth of the platform's own
+  pictures need it), codec types inferred from a `heic` / `avif` brand
+  in low-overhead files (no document spells the rule out), and the
+  essential projection property (defined outside the staged
+  documents). Each wants a ruling.
+* **The colour of a picture without an `nclx` in a MIAF file**: this
+  crate applies the MIAF §7.3.6.4 default (full range) by default; the
+  black-box readers apply the bitstream's range there too.
+  `UnsignalledColour::Bitstream` gives their picture; which of the two
+  is the default is a product decision.
+* **Never compared with an outside rendering** (no reader on this
+  machine shows them): the tone-mapped rendition of a gain map, depth
+  and other non-alpha auxiliaries, `tili` tiled items, VVC / AVC /
+  layered-HEVC items, protected items, and a phone's live-photo
+  sequence (none is staged).
+* **Under a thread budget the band-by-band decode is 7 – 35 % slower**
+  than the whole-picture decode (one band of tiles in flight); a
+  window of two bands would trade some of the memory back.
+* **Serial decode time is the codec crates'**: a 12 MP HEIC takes
+  0.3 – 0.45 s on one worker.
+* A re-mux leaves an item that has an ICC profile and no `nclx` as it
+  is; if the re-mux gains or loses the `miaf` brand its range may be
+  read differently (the items without any `colr` are covered).
 
 ## Capability matrix
 
@@ -1127,15 +1217,21 @@ absolute luminance for a PQ alternate; the reconstruction uses
 overrides it, and relative transfers put the peak signal at
 2^H_alternate × reference white (3.6 / 3.10).
 
-## Live black-box matrix (r493, this machine: macOS 26.6 / Apple M4 Max)
+## Live black-box matrix (r493, widened r497; this machine: macOS 26.6 / Apple M4 Max)
 
 `tests/live_matrix.rs` writes its files on the spot — nothing is
-committed, the staged corpus is not involved — and holds every one of
-them against two black-box decoders. It runs wherever `heif-dec` and
+committed; the staged corpus and any other existing files join through
+a list (below) — and holds every one of them against two black-box
+decoders. It runs wherever `heif-dec` and
 `ffmpeg` are installed (both references are needed for a verdict) and
 skips otherwise; a producer that is absent contributes no cells.
 `cargo test --release --test live_matrix -- --nocapture` prints one
-line per file; `OXIDEAV_HEIF_LIVE_BIG=1` adds the large cells.
+line per file; `OXIDEAV_HEIF_LIVE_BIG=1` adds the large cells,
+`OXIDEAV_HEIF_LIVE_FILES=<list>` every file a list names (one path per
+line: a staged corpus, a camera roll) as a foreign cell whose shape —
+still, collection, sequence — is read from the file, and
+`OXIDEAV_HEIF_LIVE_ONLY=<words>` runs the cells whose tag contains
+one of the words.
 
 **Reader direction — foreign files read here.** Producers: `heif-enc`
 (libheif 1.23.4 with x265 4.3 and aom 3.15), the platform tool `sips`
@@ -1149,6 +1245,9 @@ option the tool exposes that changes the file:
 | `magick`, HEIC and AVIF | 33 | quality 1 / 50 / 100, lossless, three chroma formats, 10 and 12 bits, alpha, grey, Exif, ICC, an Exif orientation, 1×1, 513×385, a collection |
 | `ffmpeg`, AV1 | 19 | 8 and 10 bits, odd size, tiles, two rate points, a slow preset, limited-range BT.709, image sequences (plain, looped, 10-bit), the track header's matrix (three rotations, two mirrors, two mirror-and-turn combinations) |
 | large (`OXIDEAV_HEIF_LIVE_BIG=1`) | 11 | 12 MP by three producers, 48 MP (8064×6048) and 16 384×2048 from the platform tool, five of the platform's own pictures (up to 6016×6016, 144 tiles) |
+| size sweep (r497), `heif-enc` / `sips` / `magick` | 324 | 22 sizes around the codecs' block sizes — 1×2, 2×1, 3×3, 4×6, 5×4, 8×8, 9×7, 15×17, 16×16, 17×15, 31×33, 32×34, 33×31, 63×66, 64×64, 65×63, 127×130, 129×127, 255×258, 257×255, 640×1, 2×479 — each as 4:2:0, 4:4:4, with alpha and lossless (HEVC and AV1) from the black-box encoder, colour and alpha as HEIC and AVIF from the platform tool, HEIC and AVIF + alpha from `magick`; grids of 64 / 72 / 128 cut at every parity (130×66, 129×65, 257×191, 200×136), with and without alpha |
+| staged corpus (r497, `OXIDEAV_HEIF_LIVE_FILES`) | 95 | every file under `docs/image/heif/`: the 66 MPEG / vendor conformance files (items, grids, overlays, `iden`, thumbnails, `altr` / burst / stereo groups, hidden items, Exif, sequences with edit lists, thumbnail and alternate tracks, multi-layer `lhv1`, predictively coded items), the 13 protected ones, the 14 fixture bundles, the two phone pictures |
+| the platform's own pictures (r497, the same list) | 418 | every `.heic` under the system's desktop-picture, wallpaper, template and framework folders, one in eight of the 1 512 avatar textures: 8-bit and 10-bit, monochrome, alpha, grids up to 6016×6016, `irot`, ICC, `clli`, Exif, XMP |
 
 Every file is checked four ways:
 
@@ -1175,46 +1274,63 @@ Every file is checked four ways:
 * **surfaces** — `decode_primary`, the contract `decode` / `info` /
   `decode_all` and the registry demuxer + `"heif"` decoder must agree.
 
-Result of the run: **473 cells, 3 refused by their producer (`sips`
-on two AVIF quality settings and a 16-bit grey AVIF), 470 files, 462
-pass; with the large cells 481 files, 473 pass.** The eight that do
-not pass are refused by this crate, and both refusals are reported as
-gaps in the staged documents rather than guessed at:
+Result of the r497 run (`OXIDEAV_HEIF_LIVE_BIG=1` and the list of
+513 files): **1 321 foreign cells, 3 refused by their producer (`sips`
+on two AVIF quality settings and a 16-bit grey AVIF), 1 318 files,
+1 318 pass** — no file is refused or rendered out of tolerance. In
+r493 the same generated cells stood at 462 of 470 (473 of 481 with the
+large ones); the staged corpus, put through the matrix for the first
+time, at 22 of 95; the platform's pictures at 337 of 418.
 
-* the black-box encoder's four **low-overhead (`mini`) files** (HEVC
-  and AV1, with and without alpha). They carry `heic` / `avif` as
-  `ftyp.minor_version` with `explicit_codec_types_flag` = 0; Amd
-  2:2026 defines the item and configuration types such a file infers
-  for the `vvi3` brand only (L.4.3), and no staged document defines
-  them for another brand. The files this crate writes in that form
-  carry explicit types and are read by the black-box image decoder
-  (below);
-* its four files with the **omnidirectional projection property**: an
-  essential `prfr` on the item, which is not a HEIF / MIAF property;
-  an item with an essential property the reader does not recognise
-  shall not be processed (ISO/IEC 14496-12 8.11.14). The
-  black-box image decoder renders them as ordinary pictures.
+A cell passes when every comparison that applies to it holds. The
+comparisons that do **not** apply are stated on the cell, and are, over
+the 513 listed files: 13 protected items (no reader here has a key;
+`tests/protected_items.rs` decodes them under their test keys), 3
+`lhv1` and 2 predictively coded files and 4 others the black-box
+image decoder refuses (the coded planes are still held to the
+black-box video decoder), one file whose primary item is a thumbnail
+(the black box shows its master), one sequence track both independent
+video decoders refuse (its pictures reference one that is not among
+its samples).
 
-What the run found in this crate, fixed in the same round:
+What the r497 run found in this crate, fixed in the same round:
 
-* **Mirrored odd pictures were one chroma sample off.** `imir`
-  reversed each plane on its own; a subsampled picture whose mirrored
-  extent is odd then pairs every chroma sample with the wrong luma
-  columns: the black-box encoder's AV1 cells mirroring a 97×81
-  picture came out up to 41 codes off. Such a picture is now promoted to
-  4:4:4 first, as a rotation of it already was.
-* **Tracks without a `colr` box ignored the bitstream's colour.** A
-  sequence written by a video encoder (limited range in the AV1
-  sequence header, no `colr` on the sample entry) rendered up to 20
-  codes off: 3 cells. The box over-rides the bitstream (ISO/IEC
-  14496-12 12.1.5.1); without one the bitstream stands.
-* **The track header's matrix was read and never applied.** HEIF
-  7.2.1 has readers support a mirror and / or quarter turns on a
-  sequence track; `decode_all` returned the coded frames. 7 cells —
-  now equal, sample for sample, to the black-box video decoder's own
-  display of the track for every matrix.
-* `heifdump --framework` could not show a planar-RGB (`matrix` 0)
-  picture (the example, not the library).
+* **A picture without an `nclx` colour property was always shown full
+  range.** 51 of the 95 staged files came out up to 21 codes from every
+  black-box reader: outside MIAF files the bitstream's own description
+  stands, and an HEVC bitstream without the range flag is limited
+  range (see *Metadata and colour*, `UnsignalledColour`). In a MIAF
+  file this crate keeps the MIAF default where the black boxes apply
+  the bitstream; those cells are held to the black box under
+  `UnsignalledColour::Bitstream` and say so.
+* **81 of 418 of the platform's own pictures were wrong**: 46 could not
+  be decoded ("item without an hvcC property") and 35 lost their alpha
+  plane, because the files associate `irot` ahead of `hvcC` / `auxC`
+  and HEIF §6.5.1 has readers ignore a descriptive property that
+  follows a transformative one. The decoder configuration and `auxC`
+  are now honoured wherever they stand (observed behaviour: every
+  black-box reader does).
+* **A sequence with a thumbnail track or a video alternate came out as
+  16 frames for 8** (3 conformance files): thumbnail tracks and all
+  but one track of an alternate group are no longer played.
+* **The four low-overhead files** (`heic` / `avif` in
+  `ftyp.minor_version`, no explicit codec types) **and the four files
+  with an essential projection property**, refused until r497, decode
+  (observed behaviour; see the CHANGELOG).
+* **A re-mux could change the colour of a picture without an `nclx`**
+  by gaining or losing the `miaf` brand.
+
+Where this crate and the black-box image decoder differ **by reading
+of the documents**, each stated on its cell: an overlay on a
+translucent canvas (`canvas_fill_value` A below 65 535 — this crate's
+output carries the canvas's alpha, HEIF §6.6.2.2; the black box shows
+the fill opaque; the colour samples agree within 1 code on the two
+conformance files); an overlay layer at a negative offset (shown here
+— "pixel locations with a negative offset value are not included",
+the rest is — and left out there: one conformance file); an `altr`
+group (one entry here, its first decodable member; every member
+written out there); an edit list repeated a non-integer number of
+times (`Times(2)` here by MIAF Amd 1:2025 A.2's rounding up, 1 there).
 
 Where the references themselves stop (each measured, none a defect of
 a file): the black-box video decoder cuts a clean aperture to even
@@ -1231,12 +1347,19 @@ their coded planes are exact; the black-box report calls a track
 without an edit list "played once" where MIAF Amd 1:2025 A.2 says
 indefinitely, which is what `Track::loop_behaviour` answers.
 
-**Writer direction — files written here.** 296 files from every
+**Writer direction — files written here.** 506 files from every
 path of the writer, each put through the same four checks (the
 black-box decoders must reconstruct, sample for sample, what this
-crate decodes from its own file) plus a fifth: `heif-info`, `heif-dec`
+crate decodes from its own file) plus two more: `heif-info`, `heif-dec`
 and `ffmpeg` must take the file with **nothing on their error
-streams**, and the platform reader must open it.
+streams** and the platform reader must open it; and (r497) **the
+system must treat it as an ordinary photo** — `qlmanage -t` makes a
+thumbnail of the picture's shape whose mean colour is the picture's
+(alpha-weighted, within 24 codes: the thumbnail is resampled and
+colour-managed; the largest difference measured is 9.8), and the
+metadata importer behind `mdls` (`mdimport -t -d3`, run on the file
+without indexing it) reports the picture's pixel size and whether it
+has alpha.
 
 | Writer path | Cells | Shapes |
 |---|---|---|
@@ -1244,21 +1367,42 @@ streams**, and the platform reader must open it.
 | other writers, × the same four | 32 | `encode_overlay`; `encode_still_minimized` with and without alpha; contract `encode_rgb8` / `encode_rgba8`; `encode_all` as a three-image collection, a five-frame sequence and one with an alpha track |
 | rate and structure | 13 | HEVC QP 1 / 51, CTB 16 / 32 / 64, tiles, RD, loop filters off, a threaded grid; AV1 quality 1 / 100, both speeds |
 | re-mux (`HeifWriter::from_collection`) of foreign files | 9 | thumbnail + alpha, grids, pre-multiplied alpha, `clli`, a collection, Exif / XMP / ICC from the platform tool and from `magick` |
+| size sweep (r497), × the same four | 208 | the 22 sizes of the reader sweep as 4:2:0 and as 4:4:4 with alpha; grids of 64 / 128 over 130×66, 129×65 and 257×191 with and without alpha; a gain map (`tmap`, rebuilt from the committed gain-map fixture); a burst of eight pictures |
+| 12 MP (`OXIDEAV_HEIF_LIVE_BIG=1`) | 2 | 4032×3024, HEVC and AV1, the automatic 96-tile grid on 8 workers |
 
-Result: **296 written, 296 pass** — every written file is
+Result: **506 written, 506 pass** — every written file is
 reconstructed by the black-box decoders to the samples this crate
 decodes, rendered within tolerance, reported with the metadata that
-was written, and taken silently by the three command-line readers
-except where a reader has no support for the shape from any producer
-(noted per cell: the black-box video decoder on 1-sample-wide
-pictures, low-overhead files and `iden`; the platform reader on
-low-overhead files and on 12-bit 4:2:2 / 4:4:4 HEVC — the black-box
-encoder's files of those shapes are refused the same way). Overlays
-are held to 4 codes instead of 2: the canvas is composed in 8-bit
-YCbCr here and in RGB there, so the sRGB fill passes through one more
-quantisation.
+was written, taken silently by the three command-line readers, opened
+by the platform reader, thumbnailed (486 thumbnails compared) and
+indexed (494 files) by the system — except where a reader has no
+support for the shape from any producer, which is noted per cell and
+was measured on a foreign file each time: the
+black-box video decoder on 1-sample-wide pictures, low-overhead files,
+`iden` and `tmap` derivations (it shows the base image), and grid
+files over 5 MB (its probe budget ends before the last tile); the
+platform reader on low-overhead files and on 12-bit 4:2:2 / 4:4:4
+HEVC; the system's thumbnailer on pictures one or two samples thin
+(it does not return — on the platform tool's own 640×1 and 640×2 HEIC
+files either; the test runs it against a clock); the system on
+pre-multiplied alpha (reported and shown opaque, the black-box
+encoder's files the same) and on a sequence with an alpha track (it
+divides the colour by the alpha once more: the black-box encoder's
+flat (100, 120, 90) under alpha 0.59 is thumbnailed as (167, 204, 150);
+stills are right). The largest rendering difference from the black-box
+image decoder over the 506 files is 1 code (3 on three lossy overlays,
+4 on one). Overlays are held to 4 codes instead of 2:
+the canvas is composed in 8-bit YCbCr here and in RGB there, so the
+sRGB fill passes through one more quantisation.
 
-What the writer direction found, fixed in the same round:
+What the r497 writer direction found, fixed in the same round:
+
+* **The cover of a sequence with an alpha track had no alpha.** The
+  system thumbnails the track's first frame (translucent) where an
+  item reader showed the cover (opaque); the cover now carries an
+  alpha auxiliary holding the first alpha sample.
+
+What the r493 writer direction found:
 
 * **The still encoder could not declare pre-multiplied alpha.**
   `EncodeOptions::with_premultiplied_alpha` adds the `prem` reference.
@@ -1274,13 +1418,96 @@ and monochrome pictures are within 2) — its chroma reconstruction is
 its own — and it reports `irot` / `imir` as an orientation instead of
 applying them.
 
-**Never verified against an outside file** (no tool on this machine
-writes them; covered by the staged conformance / device corpus and by
-this crate's own round trips only): depth and other non-alpha
-auxiliaries, `iovl` and `iden` from a foreign writer, `clap` away from
-the origin, gain maps (`tmap`), `tili` tiled items, AVC / VVC / L-HEVC
-items, predictively coded items, protected items, metadata tracks,
-`pixi`-described unusual channel layouts, 16-bit coded samples.
+**Verified against outside files since r497** (the staged conformance
+set through the black-box image decoder's render, not only its coded
+planes): `iovl` overlays, `iden` derivations and grids of them, grids
+with an output crop, hidden items, thumbnails, `altr` / burst groups,
+Exif, sequences with edit lists. **Still never verified against an
+outside rendering** (no reader on this machine shows them; coded
+planes against the black-box video decoder where it reads them, this
+crate's own round trips otherwise): depth and other non-alpha
+auxiliaries, `clap` away from the origin from a foreign writer, the
+tone-mapped rendition of a gain map (`tmap`; the base rendition is
+verified), `tili` tiled items, AVC / VVC / L-HEVC items, predictively
+coded items, protected items, metadata tracks, `pixi`-described
+unusual channel layouts, 16-bit coded samples, the live-photo style
+sequence of a phone (none is staged: see `device-samples/README.md`).
+
+## Decoding in bands: a bounded-memory path for large pictures (r497)
+
+`decode_bands_with(bytes, &DecodeOptions, |first_row, band| …)` (and
+`decode::decode_item_bands` / `decode_primary_bands` over a parsed
+file) hands the output image to a sink **band by band**, top to
+bottom, each band the full width of the image. The bands' planes, one
+after another, are byte for byte the planes `decode_with` returns.
+
+A picture stored as a `grid` of plain coded tiles — what a phone
+writes for a 12 MP or a 48 MP still — is decoded one band of tiles at
+a time: a tile row, or a tile **column** when the picture is shown
+turned a quarter (`irot`, a portrait shot; mirrors and half turns are
+taken the same way, the first band being whichever row or column the
+shown picture starts with). Each band is composed, oriented and handed
+over before the next is decoded, so the reader holds one band of tiles
+(plus the tiles in flight under `DecodeOptions::threads`, which
+decodes the tiles of a band in parallel) instead of the picture. A
+caller that scales, converts or stores each band and drops it keeps
+its peak near one band whatever the picture's size.
+
+Everything else is decoded whole and delivered as one band
+(`BandedDecode::is_banded()` tells): a single coded item, a grid under
+a clean aperture, with an alpha plane, of odd size or of odd tile
+size, a grid of one band, a 4:2:2 grid that is turned (the turn
+promotes it to 4:4:4 over the whole canvas), overlays and the other
+derivations. A file that fails in a later band has delivered the bands
+before it; the error is the one `decode_with` gives. The limits of
+`DecodeOptions` are checked before the first tile is decoded.
+
+`tests/bands.rs` holds the bands to the whole-picture decode for both
+codecs, every layout, cut last rows and columns, every `irot` / `imir`
+chain the writer takes, and 1, 2 and 5 workers; the `heif_decode` fuzz
+target holds them on arbitrary files.
+
+**Measured** (`heifbench --bands --runs 5 --threads N`, release build,
+Apple M4 Max; the machine was shared with other builds, so the times
+are medians and the two decode columns are taken back to back in one
+process; peak resident set of a fresh process per column — "+ RGBA"
+converts the picture, or each band, to packed RGBA and drops it):
+
+| File | Whole decode | Band decode | Peak RSS, whole | Peak RSS, bands | Peak RSS, whole + RGBA | Peak RSS, bands + RGBA |
+|---|---|---|---|---|---|---|
+| 12 MP phone HEIC (the staged device sample: 48 tiles, `irot` 3 — 8 bands of tile columns), 1 worker | 305 ms | 308 ms | 32 MiB | 18 MiB | 76 MiB | **24 MiB** |
+| 48 MP HEIC (the platform tool's 8064×6048 re-size of it: 192 tiles, 16 bands), 1 worker | 712 ms | 717 ms | 86 MiB | 22 MiB | 269 MiB | **32 MiB** |
+| 12 MP AVIF (the platform tool, 48 tiles, 6 bands), 1 worker | 373 ms | 374 ms | 35 MiB | 24 MiB | 79 MiB | **28 MiB** |
+| 12 MP phone HEIC, 4 workers | 84 ms | 113 ms | 42 MiB | 22 MiB | 85 MiB | 27 MiB |
+| 48 MP HEIC, 4 workers | 197 ms | 212 ms | 102 MiB | 30 MiB | 283 MiB | 51 MiB |
+| 12 MP AVIF, 4 workers | 124 ms | 132 ms | 48 MiB | 35 MiB | 89 MiB | 44 MiB |
+
+The bytes are the whole decode's (the benchmark asserts the plane
+digests and the RGBA digest on every run). Serial, the band decode
+costs nothing; under a thread budget it is 7 – 35 % slower than the
+whole-picture decode, because only the tiles of one band are in
+flight at a time — the path buys memory, not speed. A viewer's whole
+path on a 48 MP phone picture falls from 269 MiB to 32 MiB.
+
+**Budgets** (release build, this machine class; what the figures above
+and the encode table below are held to):
+
+| | Time | Peak RSS |
+|---|---|---|
+| 12 MP phone HEIC, decode to planes, 1 worker / 4 workers | ≤ 0.5 s / ≤ 0.15 s | ≤ 48 MiB |
+| 12 MP, decode + packed RGBA, whole picture | + ≤ 0.05 s | ≤ 96 MiB |
+| 12 MP, decode + RGBA band by band | as the whole decode at 1 worker | ≤ 32 MiB |
+| 48 MP HEIC, decode to planes, 1 worker / 4 workers | ≤ 1.6 s / ≤ 0.45 s | ≤ 110 MiB |
+| 48 MP, decode + packed RGBA, whole picture | + ≤ 0.2 s | ≤ 320 MiB |
+| 48 MP, decode + RGBA band by band | as the whole decode at 1 worker | ≤ 64 MiB |
+| 12 MP HEVC encode (QP 18, automatic grid), 1 worker / 8 workers | ≤ 4 s / ≤ 0.7 s (r497: 3.87 s / 0.63 s) | ≤ 80 MiB / ≤ 128 MiB (71 / 117) |
+| 12 MP AV1 encode (quality 60), 8 workers | ≤ 0.6 s (0.48 s) | ≤ 136 MiB (124) |
+| 48 MP HEVC encode, 8 workers | ≤ 2.8 s (2.47 s) | ≤ 300 MiB (279; 141 of it held before the encode starts — the source picture) |
+
+The decode-time ceilings are those of the r493 table below (measured
+on other 12 MP / 48 MP pictures: 421 ms and 1 464 ms serial); the
+encode side did not change this round and its figures are a
+re-measurement of the r487 / r488 tables.
 
 ## A viewer's path: open, decode, RGBA (r493)
 
