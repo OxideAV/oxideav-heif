@@ -1416,6 +1416,18 @@ pub fn is_transformative_type(t: &FourCc) -> bool {
     matches!(t, b"clap" | b"irot" | b"imir" | b"iscl")
 }
 
+/// `true` for a property type this crate carries without modelling its
+/// fields and still counts as recognised when it is marked essential:
+/// `prfr`, the projection format of an omnidirectional picture. It
+/// describes how the decoded picture maps onto a sphere and leaves the
+/// decoded samples as they are, so the item is shown as the flat
+/// projected picture — the observed behaviour of the black-box readers;
+/// the property's fields are defined outside the documents this crate
+/// is written from, and its body is kept raw ([`Property::Unknown`]).
+pub fn is_opaque_descriptive_type(t: &FourCc) -> bool {
+    matches!(t, b"prfr")
+}
+
 /// One resolved association: the property, its 1-based `ipco` index and
 /// its `essential` flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1550,6 +1562,7 @@ impl ItemProperties {
         self.entries
             .iter()
             .filter(|e| e.essential && matches!(e.property, Property::Unknown(_)))
+            .filter(|e| !is_opaque_descriptive_type(&e.property.box_type()))
             .map(|e| e.property.box_type())
             .collect()
     }
