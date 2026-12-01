@@ -1539,14 +1539,32 @@ impl ItemProperties {
     }
 
     /// Descriptive properties a reader honours: those *before* the first
-    /// transformative or unrecognized property (§6.5.1).
+    /// transformative or unrecognized property (§6.5.1) — and, wherever
+    /// they stand in the sequence, the two that say how the item is
+    /// decoded and what it is: its decoder configuration and its
+    /// `auxC`.
+    ///
+    /// §6.5.1 has readers ignore a descriptive property that follows a
+    /// transformative one, because its semantics are those of the image
+    /// *before* the transformations. Neither a decoder configuration
+    /// nor an auxiliary type describes the picture's geometry, and
+    /// ignoring them leaves an item that cannot be decoded, or an alpha
+    /// plane that is no longer one. A widely deployed platform writer
+    /// associates `irot` ahead of `pixi`, `hvcC` and `auxC` in a share
+    /// of its files (observed on its own system pictures), and every
+    /// black-box reader this crate is measured against decodes them
+    /// with the configuration and the alpha plane in effect. A `pixi`,
+    /// an `ispe` or any other descriptive property in that position
+    /// stays ignored.
     pub fn descriptive(&self) -> impl Iterator<Item = &PropertyEntry> {
-        self.entries
-            .iter()
-            .take_while(|e| {
-                !e.property.is_transformative() && !matches!(e.property, Property::Unknown(_))
-            })
-            .filter(|e| !e.property.is_transformative())
+        let mut leading = true;
+        self.entries.iter().filter(move |e| {
+            if e.property.is_transformative() || matches!(e.property, Property::Unknown(_)) {
+                leading = false;
+                return false;
+            }
+            leading || e.property.is_decoder_config() || matches!(e.property, Property::AuxC(_))
+        })
     }
 
     /// Transformative properties in association order (§6.3).
@@ -3254,6 +3272,7 @@ mod tests {
         };
         assert_eq!(props.ispe().unwrap().width, 4);
         assert!(props.pixi().is_none(), "pixi after irot is ignored");
+        assert!(props.hvcc().is_none() && props.auxc().is_none());
         assert_eq!(props.transformative().count(), 2);
         assert_eq!(props.unsupported_essential(), vec![*b"zzzz"]);
         assert_eq!(props.output_size((4, 2), false).unwrap(), (2, 4));
