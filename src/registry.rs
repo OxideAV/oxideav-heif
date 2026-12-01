@@ -165,7 +165,8 @@ mod tests {
                 "item_id",
                 "base_layer_fallback",
                 "reference_white",
-                "irap_layers_only"
+                "irap_layers_only",
+                "unsignalled_colour"
             ]
         );
         assert_eq!(

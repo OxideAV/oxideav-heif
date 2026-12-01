@@ -89,6 +89,11 @@ pub struct ItemDecoder<'r> {
     unsignalled_colour: crate::api::UnsignalledColour,
 }
 
+/// How much of a coded item a codec is shown to learn the colour
+/// description its sequence-level header carries, before the whole
+/// item is tried (see `ItemDecoder::bitstream_colour`).
+const SEQUENCE_HEADER_PROBE_BYTES: usize = 256;
+
 /// The decoded pictures HEVC tile items (`hvt1`, HEIF B.2.5) are cut
 /// from, kept across the item decodes of one file
 /// ([`ItemDecoder::with_tile_pictures`]): the tile items of a picture
@@ -152,7 +157,7 @@ impl<'r> ItemDecoder<'r> {
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
-            unsignalled_colour: crate::api::UnsignalledColour::Standard,
+            unsignalled_colour: crate::api::UnsignalledColour::Bitstream,
         }
     }
 
@@ -169,7 +174,7 @@ impl<'r> ItemDecoder<'r> {
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
-            unsignalled_colour: crate::api::UnsignalledColour::Standard,
+            unsignalled_colour: crate::api::UnsignalledColour::Bitstream,
         }
     }
 
@@ -270,7 +275,8 @@ impl<'r> ItemDecoder<'r> {
 
     /// Select the colour description of a coded image without an `nclx`
     /// colour property (see
-    /// [`UnsignalledColour`](crate::api::UnsignalledColour)).
+    /// [`UnsignalledColour`](crate::api::UnsignalledColour); the
+    /// default is the bitstream's own description in every file).
     pub fn with_unsignalled_colour(mut self, policy: crate::api::UnsignalledColour) -> Self {
         self.unsignalled_colour = policy;
         self
@@ -296,8 +302,8 @@ impl<'r> ItemDecoder<'r> {
         }
         let from_bitstream = match self.unsignalled_colour {
             U::MiafDefault => false,
-            U::Bitstream => true,
-            _ => !file.file_type.has_brand(&crate::ftyp::BRAND_MIAF),
+            U::Standard => !file.file_type.has_brand(&crate::ftyp::BRAND_MIAF),
+            _ => true,
         };
         let colr = from_bitstream
             .then(|| self.bitstream_colour(file, node))
@@ -343,10 +349,26 @@ impl<'r> ItemDecoder<'r> {
         let mut signal = dec.output_params().map(|p| p.color_signal);
         let inferred_limited = matches!(params.codec_id.as_str(), CODEC_ID_HEVC | CODEC_ID_AVC);
         if !inferred_limited && !signal.as_ref().is_some_and(named) {
-            // The sequence header travels with the picture.
+            // The sequence header travels with the picture, at the
+            // head of its data: the codec is shown a short prefix
+            // first (a decoder of its own — whatever it makes of the
+            // cut is dropped with it), which costs no picture decode,
+            // and the whole item only when the prefix did not tell.
             let data = self.item_payload(file, leaf.item.id).ok()?;
-            let pkt = Packet::new(0, TimeBase::new(1, 1), data.into_owned()).with_keyframe(true);
-            if dec.send_packet(&pkt).is_ok() {
+            let packet = |bytes: &[u8]| {
+                Packet::new(0, TimeBase::new(1, 1), bytes.to_vec()).with_keyframe(true)
+            };
+            let mut described = None;
+            if data.len() > SEQUENCE_HEADER_PROBE_BYTES
+                && let Ok(mut probe) = self.instantiate(&params)
+            {
+                let _ = probe.send_packet(&packet(&data[..SEQUENCE_HEADER_PROBE_BYTES]));
+                let _ = probe.receive_frame();
+                described = probe.output_params().map(|p| p.color_signal).filter(named);
+            }
+            if described.is_some() {
+                signal = described;
+            } else if dec.send_packet(&packet(&data)).is_ok() {
                 // A picture or the announcement of its shape, whichever
                 // the codec has first.
                 let _ = dec.receive_frame();

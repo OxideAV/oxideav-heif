@@ -578,25 +578,48 @@ both paths (`tests/sequence.rs`, `tests/mux.rs`).
 `HeifImage::color` is a `ColorInfo { range, primaries, transfer,
 matrix }` (H.273 code points) filled from the item's `colr` `nclx`.
 An item **without one** (an ICC-only `colr` included) is described by
-`DecodeOptions::unsignalled_colour` (r497), because two documents
-answer and they differ:
+`DecodeOptions::unsignalled_colour`, because two documents answer and
+they differ. **The default is the bitstream's own description in every
+file** (since r498; r497 introduced the option with `Standard` as its
+default):
 
 | `UnsignalledColour` | A MIAF file (`miaf` brand) | Any other file |
 |---|---|---|
-| `Standard` (the default) | the MIAF §7.3.6.4 default — BT.709 primaries (1), sRGB transfer (13), BT.601 matrix (6), **full range**; the bitstream is ignored (its NOTE 1) | what the bitstream says of itself (ISO/IEC 14496-12 §12.1.5.1: the box takes precedence over the bitstream, which therefore stands without one); code points it leaves unspecified from the MIAF default; an HEVC / AVC bitstream that names no range is **limited range** (the flag is inferred as 0, H.265 E.3.1 / H.264 E.2.1) |
-| `Bitstream` | the bitstream's description, as in the right-hand column | the same |
-| `MiafDefault` | the MIAF default | the MIAF default (what this crate did for every file before r497) |
+| `Bitstream` (**the default**) | what the bitstream says of itself (ISO/IEC 14496-12 §12.1.5.1: the box takes precedence over the bitstream, which therefore stands without one); code points it leaves unspecified from the MIAF §7.3.6.4 default; an HEVC / AVC bitstream that names no range is **limited range** (the flag is inferred as 0, H.265 E.3.1 / H.264 E.2.1) | the same |
+| `Standard` (opt-in) | the MIAF §7.3.6.4 default — BT.709 primaries (1), sRGB transfer (13), BT.601 matrix (6), **full range**; the bitstream is ignored (its NOTE 1) | the bitstream's description, as under `Bitstream` |
+| `MiafDefault` (opt-in) | the MIAF default | the MIAF default (what this crate did for every file before r497) |
 
-The black-box readers on this machine apply the bitstream's range in
-MIAF files too; `Bitstream` gives their picture (within the rounding
-bound of the live matrix on every staged file). The description is
-read from the decoder configuration without decoding a picture (an
-`av1C` that does not carry its sequence header costs one decode);
-`decode`, `decode_all` and the band decode follow the option, `info`
-and the registry demuxer's stream parameters answer with `Standard`.
+The default is one reading for every file, and the picture every
+black-box reader on this machine shows — they apply the bitstream's
+range in MIAF files too (the live matrix holds every staged file to
+them under the default, within its rounding bound). MIAF §7.3.6.4
+reads otherwise for a `miaf`-branded file; a caller that wants that
+document followed asks for it: `DecodeOptions::with_unsignalled_colour`
+(`decode_with`, `decode_all_with`, `decode_bands_with`),
+`ItemDecoder::with_unsignalled_colour`, and on the registry path the
+`"heif"` decoder's `unsignalled_colour` option (`bitstream` /
+`standard` / `miaf_default`; `HeifDecoderOptions::with_unsignalled_colour`).
+The description is
+read from the decoder configuration without decoding a picture; for an
+`av1C` that does not carry its sequence header the codec is shown the
+first 256 bytes of the item (the whole item, one decode, only when
+that does not tell — r497 always decoded it: a 12 MP one-item AVIF
+without an `nclx` took 0.40 s and 108 MiB where it now takes 0.20 s
+and 87 MiB, see below);
+every surface follows the option, and those that take none — `info`,
+the registry demuxer's stream parameters — answer with the default.
+(The standalone build, without the codec crates, cannot read a
+bitstream: its `info` reports the MIAF default for such an item.)
+Thumbnails and auxiliaries follow the same rule as any other item.
 Tracks have no MIAF
 default (§7.3.6.4 is about image items): a sample entry without a
-`colr` is described by its bitstream under every setting. On encode the image's
+`colr` is described by its bitstream under every setting — also in the
+stream the registry demuxer composes from a master and its alpha
+track. A re-mux (`HeifWriter::import_item` / `from_files` /
+`from_collection`) writes no colour property for an item that had
+none, so the picture is shown the same before and after; the `miaf`
+brand, which decides under `Standard`, is left out of the written file
+when an item came from a file without it. On encode the image's
 colour is the `colr` written, with code points left unspecified (2)
 filled from `EncodeOptions::colr`; for RGB sources (packed or `Gbrp*`)
 the matrix always comes from `EncodeOptions::colr`, since the image's
@@ -689,11 +712,14 @@ What still stands between this crate and unattended production use:
   in low-overhead files (no document spells the rule out), and the
   essential projection property (defined outside the staged
   documents). Each wants a ruling.
-* **The colour of a picture without an `nclx` in a MIAF file**: this
-  crate applies the MIAF §7.3.6.4 default (full range) by default; the
-  black-box readers apply the bitstream's range there too.
-  `UnsignalledColour::Bitstream` gives their picture; which of the two
-  is the default is a product decision.
+* **The colour of a picture without an `nclx` in a MIAF file**: MIAF
+  §7.3.6.4 gives it a full-range default and has the bitstream
+  ignored; this crate shows the bitstream's description by default
+  (r498, as every black-box reader here does) and keeps the MIAF
+  reading as the opt-in `UnsignalledColour::Standard` / `MiafDefault`.
+  A re-mux that gathers an unsignalled item of a MIAF file and one of
+  another file cannot keep both under `Standard` (one brand decides
+  for the whole file); under the default both are kept.
 * **Never compared with an outside rendering** (no reader on this
   machine shows them): the tone-mapped rendition of a gain map, depth
   and other non-alpha auxiliaries, `tili` tiled items, VVC / AVC /
@@ -1282,6 +1308,40 @@ r493 the same generated cells stood at 462 of 470 (473 of 481 with the
 large ones); the staged corpus, put through the matrix for the first
 time, at 22 of 95; the platform's pictures at 337 of 418.
 
+**The r498 run, under the new default** (`UnsignalledColour::Bitstream`
+for every file; the same generated cells, the large ones, and a list
+of 505 files — the 95 staged files and 410 of the platform's
+pictures): 1 819 cells, 3 refused by their producer, **1 310 of 1 310
+foreign files and 506 of 506 written files pass** — the same counts
+as r497's head on the same list, run the same day. What moved is how 15 staged cells pass: the MIAF-branded
+conformance files without an `nclx` (C045 – C047, C049 – C053,
+MIAF001 – MIAF007) were held to the black box under the opt-in
+`Bitstream` reading and marked as shown otherwise by default; they are
+now held to it as decoded, and the matrix has no colour-policy
+exception left. The staged corpus stands at 95 of 95 either way. The
+re-muxes of foreign MIAF files in the matrix are 1 – 20 bytes smaller
+(no colour property is written for an item that had none) and render
+as before.
+
+Decode time under the new default (`heifbench --no-encode --runs 5
+--threads 1`, the same machine and binaries built from r497's head and
+this round's, run alternately; median of 5, peak resident set of a
+fresh process):
+
+| 12 MP file | r497 head | r498 |
+|---|---|---|
+| phone HEIC (the staged device sample, 48 tiles, `nclx` present) | 0.249 – 0.256 s, 28 MiB | 0.249 – 0.253 s, 28 MiB |
+| one `hvc1` item, no `colr`, `miaf` brand | 0.232 s, 75 MiB | 0.231 s, 75 MiB |
+| one `av01` item, ICC `colr` only (as a black-box encoder writes it), `miaf` brand | 0.203 s, 87 MiB | 0.203 s, 87 MiB |
+| one `av01` item, no `colr`, `miaf` brand | 0.204 s, 87 MiB | 0.204 s, 87 MiB |
+| one `av01` item, no `colr`, no `miaf` brand | 0.404 s, 108 MiB | 0.203 s, 87 MiB |
+
+The last row is what the two AV1 rows above it would have become under
+the new default with r497's way of asking an AV1 bitstream for its
+description (a decode of the item: measured 0.40 s and 108 MiB on
+both before the prefix probe went in). The budgets below are
+unchanged.
+
 A cell passes when every comparison that applies to it holds. The
 comparisons that do **not** apply are stated on the cell, and are, over
 the 513 listed files: 13 protected items (no reader here has a key;
@@ -1300,9 +1360,10 @@ What the r497 run found in this crate, fixed in the same round:
   black-box reader: outside MIAF files the bitstream's own description
   stands, and an HEVC bitstream without the range flag is limited
   range (see *Metadata and colour*, `UnsignalledColour`). In a MIAF
-  file this crate keeps the MIAF default where the black boxes apply
-  the bitstream; those cells are held to the black box under
-  `UnsignalledColour::Bitstream` and say so.
+  file r497 kept the MIAF default where the black boxes apply the
+  bitstream, and held those cells to the black box under
+  `UnsignalledColour::Bitstream`; since r498 that is the default and
+  the cells are held to it as they are.
 * **81 of 418 of the platform's own pictures were wrong**: 46 could not
   be decoded ("item without an hvcC property") and 35 lost their alpha
   plane, because the files associate `irot` ahead of `hvcC` / `auxC`

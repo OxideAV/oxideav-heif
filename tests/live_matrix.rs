@@ -3264,38 +3264,6 @@ fn verify(
             (Ok(_), Ok(_), None) if primary_is_thumbnail => Verdict::NotApplicable(
                 "the primary is a thumbnail item; the black box shows its master".into(),
             ),
-            // A MIAF file without an `nclx`: MIAF 7.3.6.4 defines the
-            // full-range default and has the bitstream ignored; the
-            // black box applies the bitstream's range all the same.
-            // The picture under the bitstream's description
-            // (`UnsignalledColour::Bitstream`) is held to it.
-            (Ok(ours), Ok(r), None)
-                if !img.nclx_explicit
-                    && !r.pngs.is_empty()
-                    && file.file_type.has_brand(b"miaf")
-                    && ours
-                        .delta(&Rgba::from_png(&r.pngs[0]))
-                        .is_ok_and(|d| d.0 > RGB_TOLERANCE) =>
-            {
-                let policy = oxideav_heif::UnsignalledColour::Bitstream;
-                match decode_primary(&file, ItemDecoder::direct().with_unsignalled_colour(policy))
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| Rgba::from_frame(&b.frame, &b.nclx))
-                {
-                    Ok(b) => match rgb_verdict(
-                        &b,
-                        &Rgba::from_png(&r.pngs[0]),
-                        "under the bitstream's colour description, vs black-box render",
-                        RGB_TOLERANCE,
-                    ) {
-                        Verdict::Pass(t) => Verdict::Pass(format!(
-                            "{t}; shown with the MIAF 7.3.6.4 default by default"
-                        )),
-                        v => v,
-                    },
-                    Err(e) => Verdict::Fail(format!("bitstream colour: {e}")),
-                }
-            }
             // A listed file with several images: the black box writes
             // them in its own order, the primary is one of them (all
             // of them are compared by the collection check).
@@ -3796,11 +3764,9 @@ fn check_collection(bytes: &[u8], render: Option<&ForeignRender>) -> Verdict {
         return Verdict::NotApplicable("the black box refuses the file".into());
     };
     // The black box shows a picture without an `nclx` under its
-    // bitstream's colour description, in MIAF files too: the images
-    // are compared under that reading (see `UnsignalledColour`).
-    let opts = oxideav_heif::DecodeOptions::default()
-        .with_unsignalled_colour(oxideav_heif::UnsignalledColour::Bitstream);
-    let frames = match oxideav_heif::decode_all_with(bytes, &opts) {
+    // bitstream's colour description, in MIAF files too — this
+    // crate's default (see `UnsignalledColour`).
+    let frames = match oxideav_heif::decode_all(bytes) {
         Ok(f) => f,
         Err(e) => return Verdict::Fail(format!("decode_all: {e}")),
     };

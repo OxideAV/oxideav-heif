@@ -190,6 +190,22 @@ fn output_colour<D: AsRef<[u8]>>(file: &HeifFile<D>, node: &ImageNode) -> crate:
     decode::ItemDecoder::direct().colour_of(file, of).0
 }
 
+/// The colour description of the pictures a composed track stream
+/// decodes to when its sample entry carries no `nclx`: what the first
+/// sample's synthesized still is shown with (its bitstream's
+/// description — ISO/IEC 14496-12 §12.1.5.1 — else the MIAF §7.3.6.4
+/// default).
+fn composed_track_colour<D: AsRef<[u8]>>(file: &HeifFile<D>, track: &Track) -> crate::props::Colr {
+    let described = || {
+        let sample = track.samples.first()?;
+        let still = synthesize_still((track, sample_bytes(file, sample).ok()?), None, &[]).ok()?;
+        let still = HeifFile::parse(&still).ok()?;
+        let node = build_graph(&still, still.primary_item().ok()?.id).ok()?;
+        Some(output_colour(&still, &node))
+    };
+    described().unwrap_or(crate::props::Colr::MIAF_DEFAULT)
+}
+
 /// Codec id for a sample-entry type, through the resolver first and
 /// by the well-known types otherwise.
 fn codec_id_for_entry(entry_type: &[u8; 4], codecs: &dyn CodecResolver) -> Option<CodecId> {
@@ -241,6 +257,10 @@ struct TrackStream {
     /// as a per-frame blob. A composed stream exists for a master with
     /// an alpha track or at least one such metadata track.
     metadata_track_indices: Vec<usize>,
+    /// A composed stream whose sample entry carries no `nclx`: the
+    /// colour description its bitstream gives (read once at open),
+    /// written on every synthesized still.
+    described_colour: Option<crate::props::Colr>,
     /// This stream is a timed metadata track surfaced as a `Data`
     /// stream: packets are the sample payloads (`Exif` offset word
     /// resolved).
@@ -308,6 +328,21 @@ pub fn synthesize_still(
     alpha: Option<(&Track, &[u8])>,
     metadata: &[(crate::sequence::MetadataTrackKind, &[u8])],
 ) -> Result<Vec<u8>> {
+    synthesize_described_still(master, alpha, metadata, None)
+}
+
+/// [`synthesize_still`] with the colour description of a track whose
+/// sample entry carries no `nclx` written out (`described`: what the
+/// track's bitstream says, read once when the stream was opened), so
+/// every still of the stream is shown with it under every
+/// [`UnsignalledColour`](crate::api::UnsignalledColour) setting —
+/// tracks have no MIAF default — and no still asks its bitstream again.
+fn synthesize_described_still(
+    master: (&Track, &[u8]),
+    alpha: Option<(&Track, &[u8])>,
+    metadata: &[(crate::sequence::MetadataTrackKind, &[u8])],
+    described: Option<&crate::props::Colr>,
+) -> Result<Vec<u8>> {
     let (mt, mdata) = master;
     let me = mt
         .primary_entry()
@@ -333,8 +368,16 @@ pub fn synthesize_still(
             false,
         ),
     ];
-    if !extra.iter().any(|p| matches!(p, Property::Colr(_))) {
-        props.push((Property::Colr(crate::props::Colr::MIAF_DEFAULT), false));
+    // A sample entry without an `nclx` yields an item without one —
+    // the picture is described by its bitstream, as the track's
+    // pictures are (ISO/IEC 14496-12 §12.1.5.1) — unless the caller
+    // has read that description already.
+    if let Some(colour) = described
+        && !extra
+            .iter()
+            .any(|p| matches!(p, Property::Colr(crate::props::Colr::Nclx { .. })))
+    {
+        props.push((Property::Colr(colour.clone()), false));
     }
     for p in extra {
         let essential = matches!(p, Property::Clap(_));
@@ -694,11 +737,17 @@ impl HeifDemuxer {
                 let Some(layout) = entry_item(entry).and_then(|(_, c, _)| config_layout(&c)) else {
                     continue;
                 };
-                let colour = entry
+                let declared = entry
                     .colr
                     .iter()
                     .find(|c| matches!(c, crate::props::Colr::Nclx { .. }))
-                    .cloned()
+                    .cloned();
+                let described_colour = match declared {
+                    Some(_) => None,
+                    None => Some(composed_track_colour(&file, t)),
+                };
+                let colour = declared
+                    .or_else(|| described_colour.clone())
                     .unwrap_or(crate::props::Colr::MIAF_DEFAULT);
                 let mut params = CodecParameters::video(CodecId::new(CODEC_ID))
                     .with_color_signal(crate::image::core_bridge::color_signal_of(&colour))
@@ -728,6 +777,7 @@ impl HeifDemuxer {
                         time_base,
                         alpha_track_index: ai,
                         metadata_track_indices: metadata_track_indices.clone(),
+                        described_colour,
                         data_kind: None,
                     },
                 ));
@@ -808,6 +858,7 @@ impl HeifDemuxer {
                         time_base,
                         alpha_track_index: None,
                         metadata_track_indices: Vec::new(),
+                        described_colour: None,
                         data_kind: None,
                     },
                 ));
@@ -869,6 +920,7 @@ impl HeifDemuxer {
                         time_base,
                         alpha_track_index: None,
                         metadata_track_indices: Vec::new(),
+                        described_colour: None,
                         data_kind: Some(kind),
                     },
                 ));
@@ -1088,7 +1140,12 @@ impl oxideav_core::Demuxer for HeifDemuxer {
                     metadata.push((kind, bytes));
                 }
             }
-            synthesize_still((t, sample_bytes(&self.file, &s)?), alpha, &metadata)?
+            synthesize_described_still(
+                (t, sample_bytes(&self.file, &s)?),
+                alpha,
+                &metadata,
+                ts.described_colour.as_ref(),
+            )?
         };
         let tb = ts.time_base;
         self.tracks[i].1.cursor += 1;
@@ -1196,7 +1253,24 @@ pub struct HeifDecoderOptions {
     /// picture is not an IRAP picture instead of decoding it from its
     /// access unit.
     pub irap_layers_only: bool,
+    /// `unsignalled_colour`: the colour description of a coded image
+    /// without an `nclx` colour property — `bitstream` (the default:
+    /// the bitstream's own description in every file), `standard`
+    /// (the MIAF §7.3.6.4 default in a `miaf`-branded file, the
+    /// bitstream elsewhere) or `miaf_default` (the MIAF default in
+    /// every file). See
+    /// [`UnsignalledColour`](crate::api::UnsignalledColour).
+    pub unsignalled_colour: crate::api::UnsignalledColour,
 }
+
+/// The `unsignalled_colour` option's values, in the order of
+/// [`UNSIGNALLED_COLOUR_POLICIES`].
+const UNSIGNALLED_COLOUR_NAMES: &[&str] = &["bitstream", "standard", "miaf_default"];
+const UNSIGNALLED_COLOUR_POLICIES: [crate::api::UnsignalledColour; 3] = [
+    crate::api::UnsignalledColour::Bitstream,
+    crate::api::UnsignalledColour::Standard,
+    crate::api::UnsignalledColour::MiafDefault,
+];
 
 impl HeifDecoderOptions {
     /// Every field as a positional argument, in declaration order
@@ -1225,7 +1299,14 @@ impl HeifDecoderOptions {
             base_layer_fallback,
             reference_white,
             irap_layers_only: false,
+            unsignalled_colour: crate::api::UnsignalledColour::Bitstream,
         }
+    }
+
+    /// Set `unsignalled_colour`.
+    pub fn with_unsignalled_colour(mut self, v: crate::api::UnsignalledColour) -> Self {
+        self.unsignalled_colour = v;
+        self
     }
 
     /// Set `max_width`.
@@ -1315,6 +1396,7 @@ impl HeifDecoderOptions {
             .with_tone_mapped(self.tone_mapped)
             .with_base_layer_fallback(self.base_layer_fallback)
             .with_irap_layers_only(self.irap_layers_only)
+            .with_unsignalled_colour(self.unsignalled_colour)
     }
 }
 
@@ -1386,6 +1468,12 @@ impl oxideav_core::CodecOptionsStruct for HeifDecoderOptions {
             default: oxideav_core::OptionValue::Bool(false),
             help: "Refuse a layered item whose enhancement picture is not an IRAP picture instead of decoding it from its access unit",
         },
+        oxideav_core::OptionField {
+            name: "unsignalled_colour",
+            kind: oxideav_core::OptionKind::Enum(UNSIGNALLED_COLOUR_NAMES),
+            default: oxideav_core::OptionValue::String(String::new()),
+            help: "Colour description of a picture without an nclx colour property: bitstream (the bitstream's own, every file), standard (the MIAF default in a miaf file, the bitstream elsewhere), miaf_default (the MIAF default, every file)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &oxideav_core::OptionValue) -> CoreResult<()> {
@@ -1400,6 +1488,16 @@ impl oxideav_core::CodecOptionsStruct for HeifDecoderOptions {
             "base_layer_fallback" => self.base_layer_fallback = value.as_bool()?,
             "reference_white" => self.reference_white = value.as_f32()?,
             "irap_layers_only" => self.irap_layers_only = value.as_bool()?,
+            "unsignalled_colour" => {
+                let name = value.as_str()?;
+                self.unsignalled_colour = UNSIGNALLED_COLOUR_NAMES
+                    .iter()
+                    .position(|n| *n == name)
+                    .map(|i| UNSIGNALLED_COLOUR_POLICIES[i])
+                    .ok_or_else(|| {
+                        CoreError::invalid(format!("heif: unknown unsignalled_colour '{name}'"))
+                    })?;
+            }
             other => {
                 return Err(CoreError::invalid(format!(
                     "heif: unknown decoder option '{other}'"

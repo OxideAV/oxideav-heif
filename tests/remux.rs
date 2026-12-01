@@ -117,11 +117,13 @@ fn every_corpus_primary_remuxes_to_the_same_image() {
         let now = check(&dst, MiafProfile::Miaf)
             .map(|r| r.is_conformant())
             .unwrap_or(false);
-        // … and only when it does not change the pictures: an item
-        // without an `nclx` from a file that is not MIAF is shown with
-        // its bitstream's colour description, which the brand would
-        // replace by the MIAF 7.3.6.4 default (the colour assertion
-        // above is what holds the two files to one description).
+        // … and only when it changes the pictures under no reading:
+        // an item without an `nclx` is shown with its bitstream's
+        // colour description by default (the colour assertion above
+        // holds the two files to it), and under the opt-in
+        // `UnsignalledColour::Standard` the brand would replace that
+        // by the MIAF 7.3.6.4 default for an item from a file that is
+        // not MIAF.
         let claims = dst.file_type.has_brand(b"miaf");
         assert!(
             !claims || now,

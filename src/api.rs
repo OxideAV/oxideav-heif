@@ -1231,20 +1231,28 @@ impl ImageInfo {
 /// the property has the default one — BT.709 primaries, the sRGB
 /// transfer, the BT.601 matrix, **full range** — and the bitstream's
 /// information is ignored (its NOTE 1).
+///
+/// The default is [`Bitstream`](Self::Bitstream): one reading for
+/// every file, and the picture every black-box reader this crate is
+/// measured against shows. The MIAF reading is opt-in, per file kind
+/// ([`Standard`](Self::Standard)) or for every file
+/// ([`MiafDefault`](Self::MiafDefault)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UnsignalledColour {
     /// Each document where it applies: the MIAF default in a file that
     /// declares the `miaf` brand, the bitstream's description
     /// elsewhere (the code points it leaves unspecified taken from the
-    /// MIAF default). The default.
-    #[default]
+    /// MIAF default). Opt-in (the default of round 497).
     Standard,
-    /// The bitstream's description in every file, MIAF or not — what
-    /// the black-box readers this crate is measured against do.
+    /// The bitstream's description in every file, MIAF or not (the
+    /// code points it leaves unspecified taken from the MIAF default;
+    /// the MIAF default itself where no bitstream description can be
+    /// read). The default.
+    #[default]
     Bitstream,
     /// The MIAF default in every file (this crate's behaviour before
-    /// the choice existed).
+    /// the choice existed). Opt-in.
     MiafDefault,
 }
 
@@ -1307,7 +1315,8 @@ pub struct DecodeOptions {
     /// [`CencReading`](crate::cenc::CencReading); strict by default).
     pub cenc_reading: crate::cenc::CencReading,
     /// The colour description of a coded image without an `nclx`
-    /// colour property (see [`UnsignalledColour`]).
+    /// colour property (see [`UnsignalledColour`]; the default is the
+    /// bitstream's own description in every file).
     pub unsignalled_colour: UnsignalledColour,
     /// [`decode_all`](crate::decode_all) yields the frames of every
     /// visual track that is not an auxiliary — thumbnail tracks (HEIF
@@ -1333,7 +1342,7 @@ impl Default for DecodeOptions {
             tile_resolver: None,
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
-            unsignalled_colour: UnsignalledColour::Standard,
+            unsignalled_colour: UnsignalledColour::Bitstream,
             all_tracks: false,
         }
     }
@@ -1369,7 +1378,7 @@ impl DecodeOptions {
             tile_resolver: None,
             decryptor: None,
             cenc_reading: crate::cenc::CencReading::strict(),
-            unsignalled_colour: UnsignalledColour::Standard,
+            unsignalled_colour: UnsignalledColour::Bitstream,
             all_tracks: false,
         }
     }
