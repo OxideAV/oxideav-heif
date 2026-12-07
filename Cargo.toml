@@ -38,7 +38,7 @@ oxideav-core = { version = "0.1.43", optional = true }
 oxideav-h265 = { version = ">=0.0.18, <0.1", optional = true }
 # 0.1.9: the registry encoder rotates idr_pic_id itself, takes every
 # High-family layout, `format=avcc`, and ships the avcC record module.
-oxideav-h264 = { version = "0.1.9", optional = true }
+oxideav-h264 = { version = "0.2", optional = true }
 # 0.1.21: the decoder takes an ExecutionContext budget (tile / band /
 # wave / stripe parallel, byte-identical at any budget).
 oxideav-av1 = { version = "0.1.21", optional = true }

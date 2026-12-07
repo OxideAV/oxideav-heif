@@ -71,7 +71,7 @@ version = ">=0.0.18, <0.1"
 version = "0.1.21"
 
 [dependencies.oxideav-h264]
-version = "0.1.9"
+version = "0.2"
 
 # Prevent this fuzz package from being pulled into the umbrella
 # workspace at `crates/*` glob-resolve time.
