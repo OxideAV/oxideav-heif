@@ -14,12 +14,12 @@
 //!
 //! A `"heif"` still stream (the `"heif"` encoder's output: every packet
 //! is a complete file) is passed through: exactly one packet, written
-//! as the file; a second packet is refused.
+//! as the file. A burst of still packets becomes an image collection.
 
 use std::io::Write;
 
 use oxideav_core::{
-    Error as CoreError, Muxer, Packet, Result as CoreResult, StreamInfo, WriteSeek,
+    Error as CoreError, Muxer, Packet, Result as CoreResult, StreamInfo, TimeBase, WriteSeek,
 };
 
 use crate::av1c::Av1Config;
@@ -50,12 +50,55 @@ enum Codec {
     Still,
 }
 
+/// ISO BMFF sample durations are integer ticks at 1/timescale. A
+/// stream's time base can have a numerator other than one, and a
+/// packet can have a different clock again.
+struct TrackTiming {
+    timescale: u32,
+    last_dts: Option<i64>,
+}
+
+impl TrackTiming {
+    fn new(stream: &StreamInfo) -> Self {
+        Self {
+            timescale: u32::try_from(stream.time_base.den().max(1)).unwrap_or(u32::MAX),
+            last_dts: None,
+        }
+    }
+
+    /// The step between consecutive decode timestamps closes the
+    /// previous sample, including a variable-rate interval. Keep the
+    /// packet's own duration for the last sample or untimed input.
+    fn duration(&mut self, packet: &Packet, previous: Option<&mut u32>) -> Result<u32> {
+        let base = TimeBase::new(1, i64::from(self.timescale));
+        let ticks = |n| {
+            packet
+                .time_base
+                .rescale_checked(n, base)
+                .ok_or_else(|| HeifError::invalid("heif muxer: invalid or overflowing sample time"))
+        };
+        let duration = |n: i64| {
+            u32::try_from(n.max(1))
+                .map_err(|_| HeifError::invalid("heif muxer: sample duration exceeds 32 bits"))
+        };
+        let current = packet.dts.or(packet.pts).map(ticks).transpose()?;
+        let len = duration(ticks(packet.duration.unwrap_or(1).max(1))?)?;
+        if let (Some(prev), Some(now), Some(slot)) = (self.last_dts, current, previous)
+            && now > prev
+        {
+            *slot = duration(now.saturating_sub(prev))?;
+        }
+        self.last_dts = current;
+        Ok(len)
+    }
+}
+
 /// A timed metadata stream on its way to a metadata track: stream
 /// index, kind, media timescale, `(sample, duration)` so far.
 struct MetadataStream {
     index: u32,
     kind: MetadataTrackKind,
-    timescale: u32,
+    timing: TrackTiming,
     samples: Vec<(Vec<u8>, u32)>,
 }
 
@@ -63,6 +106,7 @@ struct MetadataStream {
 pub struct HeifSequenceMuxer {
     output: Box<dyn WriteSeek>,
     stream: StreamInfo,
+    timing: TrackTiming,
     codec: Codec,
     hvcc: Option<HevcConfig>,
     av1c: Option<Av1Config>,
@@ -160,13 +204,14 @@ impl HeifSequenceMuxer {
                 Some(MetadataStream {
                     index: s.index,
                     kind,
-                    timescale: s.time_base.den().max(1) as u32,
+                    timing: TrackTiming::new(s),
                     samples: Vec::new(),
                 })
             })
             .collect();
         Ok(Self {
             output,
+            timing: TrackTiming::new(&stream),
             stream,
             codec,
             hvcc,
@@ -184,7 +229,12 @@ impl HeifSequenceMuxer {
     }
 
     fn push(&mut self, packet: &Packet) -> Result<()> {
-        let duration = packet.duration.unwrap_or(1).max(1) as u32;
+        let duration = if matches!(self.codec, Codec::Still) {
+            1
+        } else {
+            self.timing
+                .duration(packet, self.samples.last_mut().map(|s| &mut s.1))?
+        };
         match self.codec {
             Codec::Still => {
                 // The packet must be a HEIF file this crate can read.
@@ -363,7 +413,7 @@ impl HeifSequenceMuxer {
                 }
                 Codec::Still => unreachable!("handled above"),
             };
-        let timescale = self.stream.time_base.den().max(1) as u32;
+        let timescale = self.timing.timescale;
         let mut sw = SequenceWriter::new(entry_type, config.clone(), w as u16, h as u16, timescale);
         sw.copyrights = self.copyrights.clone();
         // The stream's metadata blobs (r476, core 0.1.40): the ICC
@@ -383,7 +433,7 @@ impl HeifSequenceMuxer {
             }
             sw.push_metadata_track(SequenceMetadataTrack::new(
                 m.kind,
-                m.timescale,
+                m.timing.timescale,
                 m.samples
                     .iter()
                     .map(|(d, dur)| crate::writer::SequenceSample::new(d.clone(), *dur, true))
@@ -476,7 +526,9 @@ impl Muxer for HeifSequenceMuxer {
                 .iter_mut()
                 .find(|m| m.index == packet.stream_index)
             {
-                let duration = u32::try_from(packet.duration.unwrap_or(1).max(1)).unwrap_or(1);
+                let duration = m
+                    .timing
+                    .duration(packet, m.samples.last_mut().map(|s| &mut s.1))?;
                 m.samples.push((packet.data.clone(), duration));
             }
             return Ok(());

@@ -406,6 +406,24 @@ fn sequence_file_carries_stco_and_opens_in_third_party_readers() {
         ("ffprobe", vec!["-v", "error", p]),
         ("/usr/bin/sips", vec!["-g", "pixelWidth", p]),
     ] {
+        if bin == "magick"
+            && let Ok(formats) = std::process::Command::new(bin)
+                .args(["-list", "format"])
+                .output()
+            && formats.status.success()
+            && !String::from_utf8_lossy(&formats.stdout)
+                .lines()
+                .any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields
+                        .next()
+                        .is_some_and(|name| matches!(name.trim_end_matches('*'), "HEIC" | "HEIF"))
+                        && fields.any(|field| field.starts_with('r'))
+                })
+        {
+            eprintln!("SKIP magick: this installation has no HEIF reader");
+            continue;
+        }
         match std::process::Command::new(bin).args(&args).output() {
             Ok(o) => {
                 assert!(
@@ -415,7 +433,10 @@ fn sequence_file_carries_stco_and_opens_in_third_party_readers() {
                 );
                 opened.push(bin);
             }
-            Err(_) => eprintln!("SKIP {bin}: not installed"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIP {bin}: not installed");
+            }
+            Err(err) => panic!("failed to run {bin}: {err}"),
         }
     }
     eprintln!("sequence opened by {opened:?}");
@@ -1128,4 +1149,63 @@ fn encoder_declares_its_embedded_blob_kinds() {
         vec![BlobKind::ICC, BlobKind::EXIF, BlobKind::XMP]
     );
     assert!(!imp.caps.embeds_blob(&BlobKind::IPTC));
+}
+
+#[test]
+fn fractional_sequence_uses_dts_gaps_and_rescales_the_final_packet() {
+    let ctx = context();
+    let mut params = CodecParameters::video(CodecId::new("h265"));
+    params.width = Some(32);
+    params.height = Some(32);
+    params.pixel_format = Some(PixelFormat::Yuv420P);
+    params.options = oxideav_core::CodecOptions::new().set("mode", "pcm");
+    let mut encoder = ctx.codecs.first_encoder(&params).unwrap();
+    let stream = StreamInfo {
+        index: 0,
+        time_base: TimeBase::new(1001, 30_000),
+        duration: None,
+        start_time: Some(0),
+        params: encoder.output_params().clone(),
+    };
+    let path = std::env::temp_dir().join(format!("oxideav-vfr-{}.heics", std::process::id()));
+    let file = Box::new(std::fs::File::create(&path).unwrap());
+    let mut muxer = ctx.containers.open_muxer("heif", file, &[stream]).unwrap();
+    muxer.write_header().unwrap();
+    for (i, t) in [0, 1, 3].into_iter().enumerate() {
+        let (vf, _) = frame(i as u32).to_core().unwrap();
+        encoder.send_frame(&Frame::Video(vf)).unwrap();
+        let packet = encoder
+            .receive_packet()
+            .unwrap()
+            .with_time_base(TimeBase::new(1, 90_000))
+            .with_pts(t * 3003)
+            .with_dts(t * 3003)
+            .with_duration(3003);
+        muxer.write_packet(&packet).unwrap();
+    }
+    muxer.write_trailer().unwrap();
+    drop(muxer);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut demuxer = ctx
+        .containers
+        .open_demuxer("heif", Box::new(Cursor::new(bytes)), &ctx.codecs)
+        .unwrap();
+    let track = demuxer
+        .streams()
+        .iter()
+        .find(|s| s.params.codec_id.as_str() == "h265")
+        .unwrap()
+        .clone();
+    assert_eq!(track.time_base, TimeBase::new(1, 30_000));
+    let mut durations = vec![];
+    loop {
+        match demuxer.next_packet() {
+            Ok(p) if p.stream_index == track.index => durations.push(p.duration.unwrap()),
+            Ok(_) => {}
+            Err(Error::Eof) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(durations, [1001, 2002, 1001]);
 }
