@@ -1,6 +1,6 @@
 //! YCbCr → RGB conversion of a composed [`HeifFrame`] (H.273 §8.3
 //! matrix coefficients, full / limited range), the last step a renderer
-//! needs after [`decode_primary`](crate::decode::decode_primary) in the
+//! needs after `decode_primary` in the
 //! `registry` build or after composing an externally decoded item in
 //! the standalone build.
 //!

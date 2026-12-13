@@ -2,7 +2,7 @@
 //!
 //! The standalone build (no `registry` feature) exposes this type as the
 //! only error surface; with `registry` on it also converts into
-//! [`oxideav_core::Error`] so framework callers see the familiar
+//! `oxideav_core::Error` so framework callers see the familiar
 //! `InvalidData` / `Unsupported` / `ResourceExhausted` variants.
 //!
 //! The variant set follows the workspace image-crate contract:
@@ -27,8 +27,8 @@ pub enum HeifError {
     /// Raised before any large allocation happens.
     LimitExceeded(String),
     /// An I/O error from a [`Read`](std::io::Read) / [`Write`](std::io::Write)
-    /// handed to [`decode_from`](crate::decode_from) /
-    /// [`encode_to`](crate::encode_to).
+    /// handed to `decode_from` /
+    /// `encode_to`.
     Io(std::io::Error),
     /// The pre-0.0.9 name of [`HeifError::LimitExceeded`]. No longer
     /// produced; kept one release so existing `match` arms compile.

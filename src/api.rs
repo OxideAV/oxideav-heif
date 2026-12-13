@@ -5,9 +5,9 @@
 //! [`info`], and the pixel conversions of [`HeifImage`] — which build
 //! with `default-features = false`. HEIF is a container whose pixels
 //! come from the HEVC / AV1 / AVC codec crates, and those are
-//! framework-only, so [`decode()`](crate::decode()) / [`encode()`](crate::encode())
+//! framework-only, so `decode()` / `encode()`
 //! and their one-call `rgb8` / `rgba8` variants live behind the
-//! default-on `registry` feature (see [`crate::api_registry`]). Standalone callers still get the container
+//! default-on `registry` feature (see `crate::api_registry`). Standalone callers still get the container
 //! model ([`HeifFile`]), the header ([`info`]) and composition over
 //! planes they decoded themselves ([`compose`](crate::compose)).
 
@@ -296,7 +296,7 @@ pub enum PixelFormat {
     /// 16-bit planar RGB + alpha.
     Gbrap16Le,
     /// Packed 8-bit RGB, 3 bytes per pixel (an input layout: what
-    /// [`HeifImage::from_rgb8`] builds and [`encode()`](crate::encode())
+    /// [`HeifImage::from_rgb8`] builds and `encode()`
     /// codes as 4:2:0 YCbCr).
     Rgb24,
     /// Packed 8-bit RGBA, 4 bytes per pixel ([`HeifImage::from_rgba8`]).
@@ -591,7 +591,7 @@ impl ColorInfo {
 
     /// Nothing signalled: every code point 2 ("unspecified"), range
     /// unspecified. What [`HeifImage::new`] / `From<HeifFrame>` leave
-    /// in place so that [`EncodeOptions::colr`](crate::EncodeOptions)
+    /// in place so that `EncodeOptions::colr`
     /// decides on encode; the conversions read it as the MIAF default.
     pub fn unspecified() -> Self {
         Self::new(ColorRange::Unspecified, 2, 2, 2)
@@ -737,7 +737,7 @@ impl HeifImage {
     /// image cannot be built here. The colour is [`ColorInfo::srgb`]
     /// for packed / planar RGB layouts and [`ColorInfo::unspecified`]
     /// otherwise (so `EncodeOptions::colr` governs an encode, as for a
-    /// bare frame); [`decode()`](crate::decode()) fills it from the file.
+    /// bare frame); `decode()` fills it from the file.
     pub fn new(width: u32, height: u32, format: PixelFormat, planes: Vec<Plane>) -> Result<Self> {
         let img = Self::unchecked(width, height, format, planes);
         img.validate()?;
@@ -1086,7 +1086,7 @@ impl From<HeifFrame> for HeifImage {
 // ---------------------------------------------------------------------
 
 /// Tightly packed 8-bit RGB, 3 bytes per pixel, row-major: the one-call
-/// output of [`decode_rgb8`](crate::decode_rgb8). Same definition in
+/// output of `decode_rgb8`. Same definition in
 /// every image crate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1121,7 +1121,7 @@ impl RgbImage {
 }
 
 /// Tightly packed 8-bit RGBA, 4 bytes per pixel, row-major: the
-/// one-call output of [`decode_rgba8`](crate::decode_rgba8).
+/// one-call output of `decode_rgba8`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RgbaImage {
@@ -1166,9 +1166,9 @@ pub struct ImageInfo {
     pub width: u32,
     /// Primary image height after its transformative properties.
     pub height: u32,
-    /// The layout [`decode()`](crate::decode()) yields.
+    /// The layout `decode()` yields.
     pub format: PixelFormat,
-    /// Number of images [`decode_all`](crate::decode_all) yields: the
+    /// Number of images `decode_all` yields: the
     /// displayable image items (bursts; `altr` alternatives count once)
     /// plus every sample of the image-sequence tracks.
     pub frames: u32,
@@ -1283,7 +1283,7 @@ pub struct DecodeOptions {
     /// Amd 1 §6.6.2.4.1) instead of returning the base rendition.
     /// Off by default: SDR pipelines get the SDR picture, and the
     /// decoded gain map stays available through
-    /// [`decode_primary`](crate::decode_primary).
+    /// `decode_primary`.
     pub tone_mapped: bool,
     /// Decode only the base layer of a layered (`lhv1`) item instead of
     /// its `tols` output layer set (`ItemDecoder::base_layer_fallback`
@@ -1318,7 +1318,7 @@ pub struct DecodeOptions {
     /// colour property (see [`UnsignalledColour`]; the default is the
     /// bitstream's own description in every file).
     pub unsignalled_colour: UnsignalledColour,
-    /// [`decode_all`](crate::decode_all) yields the frames of every
+    /// `decode_all` yields the frames of every
     /// visual track that is not an auxiliary — thumbnail tracks (HEIF
     /// §7.5.2) and every member of an alternate group included —
     /// instead of the tracks a player shows. Off by default.
@@ -1517,7 +1517,7 @@ impl DecodeOptions {
     }
 }
 
-/// One image of a multi-image file ([`decode_all`](crate::decode_all)).
+/// One image of a multi-image file (`decode_all`).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Frame {
@@ -1549,7 +1549,7 @@ impl Frame {
     }
 }
 
-/// An entry of a file [`decode_all_partial`](crate::decode_all_partial)
+/// An entry of a file `decode_all_partial`
 /// left out because it does not decode.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1574,11 +1574,11 @@ impl SkippedEntry {
     }
 }
 
-/// What [`decode_all_partial`](crate::decode_all_partial) returns.
+/// What `decode_all_partial` returns.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PartialDecode {
-    /// The images that decode, in [`decode_all`](crate::decode_all)'s
+    /// The images that decode, in `decode_all`'s
     /// order.
     pub frames: Vec<Frame>,
     /// The entries that do not, in the order they were met (items

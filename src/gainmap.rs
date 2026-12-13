@@ -707,7 +707,7 @@ pub fn apply_gain_map(
 /// reference white is 1.0 (B.2) but fixes no absolute luminance for
 /// it; 203 cd/m² is the value its definition of HDR headroom uses as
 /// the example (3.6, Note 1). Override with
-/// [`crate::decode::ItemDecoder::with_reference_white`].
+/// `crate::decode::ItemDecoder::with_reference_white`.
 pub const DEFAULT_HDR_REFERENCE_WHITE_NITS: f64 = 203.0;
 
 /// Factor from application-space linear (HDR reference white = 1.0)

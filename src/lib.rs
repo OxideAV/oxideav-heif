@@ -36,28 +36,37 @@
 //!   derivations, `clap` / `irot` / `imir`, alpha attachment.
 //! * [`sequence`] — `moov` / `trak` / `stbl` image-sequence tracks
 //!   (sample tables, visual sample entries, `ccst`, the §7.2.1 matrix).
-//! * [`decode`](mod@decode) (`registry`) — coded items → pixels through
-//!   `oxideav-h265` / `oxideav-av1` / `oxideav-h264` / `oxideav-h266`
-//!   ([`decode::ItemDecoder`]) and the whole-image driver
-//!   ([`decode::decode_item`] → [`DecodedImage`]).
-//! * [`vvcdec`] (`registry`) — the VVC item decoder over
-//!   `oxideav-h266`'s stream decoder and the Annex B → `vvcC` + item
-//!   data split the encoder uses.
-//! * [`demux`] (`registry`) — the framework [`Demuxer`](oxideav_core::Demuxer)
-//!   (still stream + sequence tracks) and the `"heif"` codec.
-//! * [`registry`] (`registry`) — [`register`] / the `oxideav_core::register!`
-//!   entry point, probe priority, extension hints.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+* [`decode`](mod@decode) (`registry`) — coded items → pixels through
+  `oxideav-h265` / `oxideav-av1` / `oxideav-h264` / `oxideav-h266`
+  ([`decode::ItemDecoder`]) and the whole-image driver
+  ([`decode::decode_item`] → [`DecodedImage`]).
+* [`vvcdec`] (`registry`) — the VVC item decoder over
+  `oxideav-h266`'s stream decoder and the Annex B → `vvcC` + item
+  data split the encoder uses.
+* [`demux`] (`registry`) — the framework [`Demuxer`](oxideav_core::Demuxer)
+  (still stream + sequence tracks) and the `"heif"` codec.
+* [`registry`] (`registry`) — [`register`] / the `oxideav_core::register!`
+  entry point, probe priority, extension hints.
+"#
+)]
 //! * [`writer`] — [`HeifWriter`] (MIAF-conformant still files from coded
 //!   payloads) and [`SequenceWriter`] (`msf1` image sequences).
-//! * [`encode`](mod@encode) (`registry`) — pixels → HEVC / AV1 items through the
-//!   oxideav encoders ([`encode::encode_still`]) and the `"heif"`
-//!   framework [`Encoder`](oxideav_core::Encoder).
-//! * [`mux`] (`registry`) — the framework [`Muxer`](oxideav_core::Muxer)
-//!   writing image sequences from coded packets.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+* [`encode`](mod@encode) (`registry`) — pixels → HEVC / AV1 items through the
+  oxideav encoders ([`encode::encode_still`]) and the `"heif"`
+  framework [`Encoder`](oxideav_core::Encoder).
+* [`mux`] (`registry`) — the framework [`Muxer`](oxideav_core::Muxer)
+  writing image sequences from coded packets.
+"#
+)]
 //!
-//! The standalone build (`default-features = false`) exposes all of the
-//! above — parsed structure and item bytes — without any framework or
-//! codec dependency.
+//! The standalone build handles structure, item bytes and composition.
+//! Enable `registry` for codec-backed pixel decoding and encoding.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
