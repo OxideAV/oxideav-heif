@@ -1370,7 +1370,7 @@ impl HeifWriter {
     /// it needs ([`Self::import_item`]), the first file's as the
     /// primary of the collection, the others in order. Each image keeps
     /// its own Exif / XMP / ICC items, so a burst stays per-picture;
-    /// the brands follow the items ([`Self::selected_brands`]'s rule,
+    /// the brands follow the items (`Self::selected_brands`'s rule,
     /// truthfully).
     pub fn from_files<B: AsRef<[u8]>>(files: &[B]) -> Result<Self> {
         let mut w = Self::new();

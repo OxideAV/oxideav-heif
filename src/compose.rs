@@ -1755,7 +1755,7 @@ fn cfen_packed_cells(
 /// inputs. The chroma layout follows the Cb / Cr region sizes against
 /// the luma's (equal: 4:4:4, half width: 4:2:2, half both: 4:2:0);
 /// without chroma the output is monochrome. Every input shall have one
-/// depth. A packed input is cut per [`cfen_packed_cells`].
+/// depth. A packed input is cut per `cfen_packed_cells`.
 pub fn plan_colour_format_enhancement_regions(
     cfen: &crate::derived::ColourFormatEnhancement,
     inputs: &[((u32, u32), u8)],
