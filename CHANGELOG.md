@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/OxideAV/oxideav-heif/compare/v0.0.16...v0.0.17) - 2026-12-26
+
+### Other
+
+- Walk the registry's decoder implementations in preference order with fallback
+
 ### Changed
 
 - `ItemDecoder::with_registry` no longer takes the first implementation
