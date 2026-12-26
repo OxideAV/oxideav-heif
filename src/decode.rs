@@ -87,6 +87,74 @@ pub struct ItemDecoder<'r> {
     cenc_reading: crate::cenc::CencReading,
     tile_pictures: Option<&'r TilePictures>,
     unsignalled_colour: crate::api::UnsignalledColour,
+    /// `true`: implementations flagged hardware-accelerated are skipped.
+    no_hardware: bool,
+}
+
+/// One implementation a codec instance can be made from, in the
+/// preference order of [`ItemDecoder::candidates`].
+#[derive(Clone, Copy)]
+struct Candidate {
+    make: oxideav_core::DecoderFactory,
+    /// The registry's `hardware_accelerated` flag (`false` for the
+    /// direct factories).
+    hardware: bool,
+    /// Identity of the implementation for [`ImplMemo`]: the address of
+    /// its registry record (stable for the registry borrow), `0` for a
+    /// direct factory.
+    key: usize,
+}
+
+/// Why one implementation's attempt at an item did not yield its
+/// result (see [`ItemDecoder::decode_through`]).
+pub(crate) enum Attempt {
+    /// Nothing came out of this implementation for the item: the next
+    /// one gets the same input from the start.
+    Next(HeifError),
+    /// The implementation failed after it had produced a picture of
+    /// the item: it is not swapped mid-item, the error stands.
+    Stop(HeifError),
+}
+
+/// The implementation that decoded the first coded item of one image
+/// (a grid's first tile), per codec: the items after it start with
+/// that implementation instead of walking past the ones that refused
+/// — each still falls back on its own when it fails. Set once per
+/// codec (the first item to complete; with a thread budget that is
+/// whichever tile finishes first).
+#[derive(Default)]
+pub(crate) struct ImplMemo(std::sync::Mutex<Vec<usize>>);
+
+impl ImplMemo {
+    /// The rank in `ranked` of the remembered implementation.
+    fn remembered(&self, ranked: &[Candidate]) -> Option<usize> {
+        let known = self.0.lock().ok()?;
+        ranked.iter().position(|c| known.contains(&c.key))
+    }
+
+    /// Remember `key` unless one of `ranked` already is.
+    fn remember(&self, ranked: &[Candidate], key: usize) {
+        if let Ok(mut known) = self.0.lock()
+            && !ranked.iter().any(|c| known.contains(&c.key))
+        {
+            known.push(key);
+        }
+    }
+}
+
+/// Makes further codec instances of the implementation an attempt
+/// runs on (the layer-set decode of a layered item).
+pub(crate) struct Maker<'a> {
+    decoder: &'a ItemDecoder<'a>,
+    candidate: Candidate,
+    budgeted: bool,
+}
+
+impl Maker<'_> {
+    /// A codec instance of the same implementation for `params`.
+    pub(crate) fn make(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
+        self.decoder.build(&self.candidate, params, self.budgeted)
+    }
 }
 
 /// How much of a coded item a codec is shown to learn the colour
@@ -158,10 +226,46 @@ impl<'r> ItemDecoder<'r> {
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
             unsignalled_colour: crate::api::UnsignalledColour::Bitstream,
+            no_hardware: false,
         }
     }
 
-    /// Decode through `registry` (`"h265"` / `"av1"` ids).
+    /// Decode through `registry` (`"h265"` / `"av1"` / `"h264"` ids).
+    ///
+    /// # Which implementation decodes an item
+    ///
+    /// Every implementation the registry holds for the codec that has
+    /// a decoder factory and whose size limits take the item is a
+    /// candidate, in the registry's preference order: increasing
+    /// `CodecCapabilities::priority` (lower is preferred — hardware
+    /// bridges register ahead of the pure-software decoders), ties in
+    /// registration order. [`ItemDecoder::without_hardware`] drops the
+    /// hardware-accelerated ones.
+    ///
+    /// The candidates are tried in that order, each on the item's
+    /// whole input from the start. One that refuses at construction,
+    /// or that fails before it has produced a picture of the item
+    /// (the payload is rejected, the decode fails, no picture or not
+    /// the item's pictures come out), hands over to the next. One that
+    /// fails after it has produced a picture of the item is not
+    /// swapped mid-item: its error stands. An item that decodes costs
+    /// one decode by the implementation that took it — nothing is
+    /// decoded twice on the success path.
+    ///
+    /// When every candidate fails, the error reported is that of the
+    /// least-preferred **software** candidate (the last in preference
+    /// order that is not hardware-accelerated); only when no software
+    /// candidate exists, that of the least-preferred candidate. The
+    /// verdict on a file therefore does not depend on which hardware
+    /// bridges the host has. A construction refusal is
+    /// [`HeifError::Unsupported`], a decode failure
+    /// [`HeifError::InvalidData`], as on the direct route.
+    ///
+    /// Within one image (a grid's tiles, an item's auxiliaries) the
+    /// implementation that decoded the first coded item is tried first
+    /// for the following ones, so a bridge that declines the stream is
+    /// asked once, not once per tile; every item still falls back on
+    /// its own.
     pub fn with_registry(registry: &'r CodecRegistry) -> Self {
         Self {
             registry: Some(registry),
@@ -175,6 +279,7 @@ impl<'r> ItemDecoder<'r> {
             cenc_reading: crate::cenc::CencReading::strict(),
             tile_pictures: None,
             unsignalled_colour: crate::api::UnsignalledColour::Bitstream,
+            no_hardware: false,
         }
     }
 
@@ -241,12 +346,155 @@ impl<'r> ItemDecoder<'r> {
         self.threads
     }
 
-    /// A codec instance for `params` through the configured route
-    /// (registry or direct factories), granted this decoder's thread
-    /// budget when the codec runs byte-identical under one
-    /// ([`Self::make_budgeted`]).
-    pub(crate) fn instantiate(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-        self.make_budgeted(params)
+    /// Skip the registry's hardware-accelerated implementations
+    /// (`CodecCapabilities::hardware_accelerated`): only software
+    /// decoders are candidates (see [`ItemDecoder::with_registry`]).
+    /// The direct route is software already.
+    pub fn without_hardware(mut self) -> Self {
+        self.no_hardware = true;
+        self
+    }
+
+    /// `true` after [`ItemDecoder::without_hardware`].
+    pub fn hardware_excluded(&self) -> bool {
+        self.no_hardware
+    }
+
+    /// The implementations a codec instance for `params` can come
+    /// from, most preferred first (the rule is on
+    /// [`ItemDecoder::with_registry`]); the direct route has one.
+    fn candidates(&self, params: &CodecParameters) -> Result<Vec<Candidate>> {
+        let direct = |make: oxideav_core::DecoderFactory| {
+            Ok(vec![Candidate {
+                make,
+                hardware: false,
+                key: 0,
+            }])
+        };
+        let none = || {
+            let e = CoreError::CodecNotFound(format!("no decoder for codec {}", params.codec_id));
+            HeifError::unsupported(format!("{}: {e}", params.codec_id))
+        };
+        let id = params.codec_id.as_str();
+        // VVC always decodes through this crate's wrapper over
+        // oxideav-h266's stream decoder: that crate's registry factory
+        // is a parser-only placeholder on its published line, so a
+        // registry route would resolve to a decoder that rejects every
+        // packet.
+        if id == CODEC_ID_VVC {
+            return direct(crate::vvcdec::make_decoder);
+        }
+        let Some(reg) = self.registry else {
+            return match id {
+                CODEC_ID_HEVC => direct(oxideav_h265::make_decoder),
+                CODEC_ID_AV1 => direct(oxideav_av1::registry::make_decoder),
+                CODEC_ID_AVC => direct(oxideav_h264::h264_decoder::make_decoder),
+                _ => Err(none()),
+            };
+        };
+        let mut ranked: Vec<(i32, Candidate)> = reg
+            .implementations(&params.codec_id)
+            .iter()
+            .filter(|i| !(self.no_hardware && i.caps.hardware_accelerated))
+            .filter(|i| i.caps.fits_params(params, false))
+            .filter_map(|i| {
+                Some((
+                    i.caps.priority,
+                    Candidate {
+                        make: i.make_decoder?,
+                        hardware: i.caps.hardware_accelerated,
+                        key: std::ptr::from_ref(i) as usize,
+                    },
+                ))
+            })
+            .collect();
+        if ranked.is_empty() {
+            return Err(none());
+        }
+        // Stable: registration order breaks ties.
+        ranked.sort_by_key(|(priority, _)| *priority);
+        Ok(ranked.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// A codec instance of `candidate` for `params`, granted the
+    /// thread budget when `budgeted` and the codec takes one
+    /// ([`Self::codec_takes_budget`]). A refusal is `Unsupported`.
+    fn build(
+        &self,
+        candidate: &Candidate,
+        params: &CodecParameters,
+        budgeted: bool,
+    ) -> Result<Box<dyn Decoder>> {
+        let mut dec = (candidate.make)(params)
+            .map_err(|e| HeifError::unsupported(format!("{}: {e}", params.codec_id)))?;
+        if budgeted && self.threads > 1 && Self::codec_takes_budget(params) {
+            dec.set_execution_context(&ExecutionContext::with_threads(self.threads));
+        }
+        Ok(dec)
+    }
+
+    /// Run `run` on a codec instance for `params`, falling through the
+    /// candidate implementations as [`ItemDecoder::with_registry`]
+    /// documents: `run` gets a fresh instance of each candidate in
+    /// turn (and a [`Maker`] for further instances of the same
+    /// implementation) until one returns its result; an
+    /// [`Attempt::Stop`] ends the walk with that error. `memo` carries
+    /// the implementation that worked from one item to the next.
+    pub(crate) fn decode_through<T>(
+        &self,
+        params: &CodecParameters,
+        budgeted: bool,
+        memo: Option<&ImplMemo>,
+        mut run: impl FnMut(Box<dyn Decoder>, &Maker<'_>) -> std::result::Result<T, Attempt>,
+    ) -> Result<T> {
+        let ranked = self.candidates(params)?;
+        let memo = memo.filter(|_| ranked.len() > 1);
+        let first = memo.and_then(|m| m.remembered(&ranked));
+        // The errors that may be reported, by rank in preference
+        // order (not by the order of the tries, which `memo` changes).
+        let mut software: Option<(usize, HeifError)> = None;
+        let mut any: Option<(usize, HeifError)> = None;
+        let order = first
+            .into_iter()
+            .chain((0..ranked.len()).filter(|i| Some(*i) != first));
+        for rank in order {
+            let candidate = ranked[rank];
+            let attempt = match self.build(&candidate, params, budgeted) {
+                Ok(dec) => {
+                    let maker = Maker {
+                        decoder: self,
+                        candidate,
+                        budgeted,
+                    };
+                    run(dec, &maker)
+                }
+                Err(e) => Err(Attempt::Next(e)),
+            };
+            match attempt {
+                Ok(v) => {
+                    if let Some(m) = memo {
+                        m.remember(&ranked, candidate.key);
+                    }
+                    return Ok(v);
+                }
+                Err(Attempt::Stop(e)) => return Err(e),
+                Err(Attempt::Next(e)) => {
+                    let slot = if candidate.hardware {
+                        &mut any
+                    } else {
+                        &mut software
+                    };
+                    if slot.as_ref().is_none_or(|(r, _)| rank >= *r) {
+                        *slot = Some((rank, e));
+                    }
+                }
+            }
+        }
+        // Software's verdict first; `any` then only holds hardware's.
+        Err(software
+            .or(any)
+            .expect("at least one candidate was tried")
+            .1)
     }
 
     /// Whether a codec instance for `params` is handed the thread
@@ -261,16 +509,6 @@ impl<'r> ItemDecoder<'r> {
     /// independent items (grid tiles) instead.
     fn codec_takes_budget(params: &CodecParameters) -> bool {
         params.codec_id.as_str() == CODEC_ID_AV1
-    }
-
-    /// [`Self::make`] plus the thread budget for the codecs that take
-    /// it ([`Self::codec_takes_budget`]); serial budgets change nothing.
-    fn make_budgeted(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-        let mut dec = self.make(params)?;
-        if self.threads > 1 && Self::codec_takes_budget(params) {
-            dec.set_execution_context(&ExecutionContext::with_threads(self.threads));
-        }
-        Ok(dec)
     }
 
     /// Select the colour description of a coded image without an `nclx`
@@ -343,7 +581,24 @@ impl<'r> ItemDecoder<'r> {
     ) -> Option<Colr> {
         let leaf = Self::first_coded(node)?;
         let params = Self::codec_parameters(leaf).ok()?;
-        let mut dec = self.instantiate(&params).ok()?;
+        // The first implementation, in preference order, that
+        // describes the stream answers (one that constructs lazily
+        // and knows nothing yet leaves the question to the next).
+        self.candidates(&params)
+            .ok()?
+            .iter()
+            .find_map(|c| self.colour_through(c, file, leaf, &params))
+    }
+
+    /// [`Self::bitstream_colour`] as one implementation tells it.
+    fn colour_through<D: AsRef<[u8]>>(
+        &self,
+        candidate: &Candidate,
+        file: &HeifFile<D>,
+        leaf: &ImageNode,
+        params: &CodecParameters,
+    ) -> Option<Colr> {
+        let mut dec = self.build(candidate, params, true).ok()?;
         let named =
             |s: &oxideav_core::ColorSignal| s.range != oxideav_core::ColorRange::Unspecified;
         let mut signal = dec.output_params().map(|p| p.color_signal);
@@ -360,7 +615,7 @@ impl<'r> ItemDecoder<'r> {
             };
             let mut described = None;
             if data.len() > SEQUENCE_HEADER_PROBE_BYTES
-                && let Ok(mut probe) = self.instantiate(&params)
+                && let Ok(mut probe) = self.build(candidate, params, true)
             {
                 let _ = probe.send_packet(&packet(&data[..SEQUENCE_HEADER_PROBE_BYTES]));
                 let _ = probe.receive_frame();
@@ -501,28 +756,6 @@ impl<'r> ItemDecoder<'r> {
         Ok(params)
     }
 
-    fn make(&self, params: &CodecParameters) -> Result<Box<dyn Decoder>> {
-        // VVC always decodes through this crate's wrapper over
-        // oxideav-h266's stream decoder: that crate's registry factory
-        // is a parser-only placeholder on its published line, so a
-        // registry route would resolve to a decoder that rejects every
-        // packet.
-        if params.codec_id.as_str() == CODEC_ID_VVC {
-            return crate::vvcdec::make_decoder(params)
-                .map_err(|e| HeifError::unsupported(format!("{}: {e}", params.codec_id)));
-        }
-        let r = match self.registry {
-            Some(reg) => reg.first_decoder(params),
-            None => match params.codec_id.as_str() {
-                CODEC_ID_HEVC => oxideav_h265::make_decoder(params),
-                CODEC_ID_AV1 => oxideav_av1::registry::make_decoder(params),
-                CODEC_ID_AVC => oxideav_h264::h264_decoder::make_decoder(params),
-                other => Err(CoreError::codec_not_found(other)),
-            },
-        };
-        r.map_err(|e| HeifError::unsupported(format!("{}: {e}", params.codec_id)))
-    }
-
     /// Decode one coded item to its reconstructed picture (no
     /// transformative properties applied).
     pub fn decode_coded<D: AsRef<[u8]>>(
@@ -533,8 +766,19 @@ impl<'r> ItemDecoder<'r> {
         // The budget reaches the codecs that run byte-identical under
         // it (AV1); the others stay serial and the budget is spent on
         // independent items (see `codec_takes_budget`).
+        self.decode_coded_with(file, node, None)
+    }
+
+    /// [`Self::decode_coded`] within one image's decode: `memo` is the
+    /// implementation its earlier items decoded through.
+    fn decode_coded_with<D: AsRef<[u8]>>(
+        &self,
+        file: &HeifFile<D>,
+        node: &ImageNode,
+        memo: Option<&ImplMemo>,
+    ) -> Result<HeifFrame> {
         let job = self.prepare(file, node)?;
-        Ok(job.execute(self, true)?.swap_remove(0).frame)
+        Ok(job.execute(self, true, memo)?.swap_remove(0).frame)
     }
 
     /// Everything a coded item's decode needs, gathered from the file
@@ -806,7 +1050,7 @@ impl<'r> ItemDecoder<'r> {
         file: &HeifFile<D>,
         node: &ImageNode,
     ) -> Result<Vec<LayerFrame>> {
-        self.prepare(file, node)?.execute(self, true)
+        self.prepare(file, node)?.execute(self, true, None)
     }
 }
 
@@ -939,22 +1183,19 @@ impl CodedJob {
     /// with the item decoder's budget when `budgeted`), or — for an
     /// `lhv1` item with an external base layer — through the HEVC
     /// sequence decoder fed that base picture.
-    fn execute(self, decoder: &ItemDecoder<'_>, budgeted: bool) -> Result<Vec<LayerFrame>> {
+    fn execute(
+        self,
+        decoder: &ItemDecoder<'_>,
+        budgeted: bool,
+        memo: Option<&ImplMemo>,
+    ) -> Result<Vec<LayerFrame>> {
         if self.external_base.is_some() {
             return self.run_external_base();
         }
         if self.predicted.is_some() {
             return self.run_predicted();
         }
-        let make = |params: &CodecParameters| {
-            if budgeted {
-                decoder.make_budgeted(params)
-            } else {
-                decoder.make(params)
-            }
-        };
-        let dec = make(&self.params)?;
-        self.run_all(dec, &make)
+        self.run_all(decoder, budgeted, memo)
     }
 
     /// The parameters that decode this job's access unit through the
@@ -1100,10 +1341,20 @@ impl CodedJob {
             .collect()
     }
 
+    /// Decode the item's access unit through the first candidate
+    /// implementation that yields its pictures
+    /// ([`ItemDecoder::decode_through`]). One attempt is the whole
+    /// item on one implementation: the access unit, the layer-set
+    /// decode a layered item may need, and the reading of the pictures
+    /// at the item's shape — so an implementation whose output is not
+    /// the item's (no picture, other layers, another sample layout)
+    /// hands over to the next like one that refuses the payload. Only
+    /// a decode error after a picture came out ends the walk.
     fn run_all(
         self,
-        dec: Box<dyn Decoder>,
-        make: &dyn Fn(&CodecParameters) -> Result<Box<dyn Decoder>>,
+        decoder: &ItemDecoder<'_>,
+        budgeted: bool,
+        memo: Option<&ImplMemo>,
     ) -> Result<Vec<LayerFrame>> {
         let id = self.item_id;
         let layer_set = self.layer_set_params();
@@ -1111,25 +1362,32 @@ impl CodedJob {
             .with_pts(0)
             .with_keyframe(true);
         let want = self.layers.as_ref().map(Vec::len).unwrap_or(1);
+        let layers = self.layers.unwrap_or_else(|| vec![0]);
+        let expect_layers = self.expect_layers;
         // Each picture with the shape it is read at: the item's own
         // (layout, ispe) until the codec announces a mid-stream change
         // with a `Frame::StreamParams` event (oxideav-core 0.1.43; a
         // later output layer of a different size or layout), the
         // announced one from then on. Never a picture itself.
         let start = (self.layout, self.ispe);
+        type Pictures = Vec<(oxideav_core::VideoFrame, StreamShape)>;
         let pump = |mut dec: Box<dyn Decoder>,
                     limit: usize|
-         -> Result<Vec<(oxideav_core::VideoFrame, StreamShape)>> {
+         -> std::result::Result<Pictures, Attempt> {
             dec.send_packet(&pkt).map_err(|e| {
-                HeifError::invalid(format!("item {id}: decoder rejected the payload: {e}"))
+                Attempt::Next(HeifError::invalid(format!(
+                    "item {id}: decoder rejected the payload: {e}"
+                )))
             })?;
             dec.flush()
-                .map_err(|e| HeifError::invalid(format!("item {id}: flush: {e}")))?;
+                .map_err(|e| Attempt::Next(HeifError::invalid(format!("item {id}: flush: {e}"))))?;
             let mut shape = start;
             let mut frames = Vec::with_capacity(limit.min(4));
+            let mut produced = false;
             loop {
                 match dec.receive_frame() {
                     Ok(Frame::Video(v)) => {
+                        produced = true;
                         if frames.len() < limit {
                             frames.push((v, shape));
                         }
@@ -1138,85 +1396,91 @@ impl CodedJob {
                     Ok(_) => {}
                     Err(CoreError::NeedMore) | Err(CoreError::Eof) => break,
                     Err(e) => {
-                        return Err(HeifError::invalid(format!("item {id}: decode failed: {e}")));
+                        let e = HeifError::invalid(format!("item {id}: decode failed: {e}"));
+                        return Err(if produced {
+                            Attempt::Stop(e)
+                        } else {
+                            Attempt::Next(e)
+                        });
                     }
                 }
             }
             Ok(frames)
         };
-        let mut frames = pump(dec, want)?;
-        // The item's `oinf` names the output layers of its `tols` set;
-        // the codec derives them from the VPS, whose default output
-        // layer rule may select fewer (a primary picture next to an
-        // auxiliary alpha / depth layer when only the highest layer is
-        // an output layer). The layer set is then decoded in full and
-        // the layers the `oinf` names are taken from it.
-        if let (Some(params), Some((_, expected))) = (layer_set, &self.expect_layers)
-            && !tagged_as(&frames, expected)
-            && let Ok(dec) = make(&params)
-            && let Ok(all) = pump(dec, MAX_LAYER_SET_PICTURES)
-        {
-            let mut picked = Vec::with_capacity(expected.len());
-            for want in expected {
-                if let Some(f) = all
-                    .iter()
-                    .find(|(vf, _)| vf.layer().map(|l| l.layer_id) == Some(u16::from(*want)))
-                {
-                    picked.push(f.clone());
+        decoder.decode_through(&self.params, budgeted, memo, |dec, maker| {
+            let mut frames = pump(dec, want)?;
+            // The item's `oinf` names the output layers of its `tols` set;
+            // the codec derives them from the VPS, whose default output
+            // layer rule may select fewer (a primary picture next to an
+            // auxiliary alpha / depth layer when only the highest layer is
+            // an output layer). The layer set is then decoded in full and
+            // the layers the `oinf` names are taken from it.
+            if let (Some(params), Some((_, expected))) = (&layer_set, &expect_layers)
+                && !tagged_as(&frames, expected)
+                && let Ok(dec) = maker.make(params)
+                && let Ok(all) = pump(dec, MAX_LAYER_SET_PICTURES)
+            {
+                let mut picked = Vec::with_capacity(expected.len());
+                for want in expected {
+                    if let Some(f) = all
+                        .iter()
+                        .find(|(vf, _)| vf.layer().map(|l| l.layer_id) == Some(u16::from(*want)))
+                    {
+                        picked.push(f.clone());
+                    }
+                }
+                if picked.len() == expected.len() {
+                    frames = picked;
                 }
             }
-            if picked.len() == expected.len() {
-                frames = picked;
+            if frames.is_empty() {
+                return Err(Attempt::Next(HeifError::invalid(format!(
+                    "item {id}: decoder produced no picture"
+                ))));
             }
-        }
-        if frames.is_empty() {
-            return Err(HeifError::invalid(format!(
-                "item {id}: decoder produced no picture"
-            )));
-        }
-        let layers = self.layers.unwrap_or_else(|| vec![0]);
-        if frames.len() < layers.len() {
-            return Err(HeifError::invalid(format!(
-                "item {id}: decoder produced {} of the {} output layers {layers:?}",
-                frames.len(),
-                layers.len()
-            )));
-        }
-        if let Some((tols, expected)) = &self.expect_layers {
-            for ((vf, _), want) in frames.iter().zip(expected) {
-                match vf.layer().map(|l| l.layer_id) {
-                    Some(l) if l == u16::from(*want) => {}
-                    // An untagged picture is a single-layer decode: the
-                    // bitstream (its VPS) does not describe the layers
-                    // the item's oinf / tols name.
-                    None if *want == 0 => {}
-                    None => return Err(HeifError::layered_hevc(id, *tols)),
-                    Some(l) => {
-                        return Err(HeifError::invalid(format!(
-                            "item {id}: decoder output layer {l} where output layer set {tols} \
-                             names layer {want}"
-                        )));
+            if frames.len() < layers.len() {
+                return Err(Attempt::Next(HeifError::invalid(format!(
+                    "item {id}: decoder produced {} of the {} output layers {layers:?}",
+                    frames.len(),
+                    layers.len()
+                ))));
+            }
+            if let Some((tols, expected)) = &expect_layers {
+                for ((vf, _), want) in frames.iter().zip(expected) {
+                    match vf.layer().map(|l| l.layer_id) {
+                        Some(l) if l == u16::from(*want) => {}
+                        // An untagged picture is a single-layer decode: the
+                        // bitstream (its VPS) does not describe the layers
+                        // the item's oinf / tols name.
+                        None if *want == 0 => {}
+                        None => return Err(Attempt::Next(HeifError::layered_hevc(id, *tols))),
+                        Some(l) => {
+                            return Err(Attempt::Next(HeifError::invalid(format!(
+                                "item {id}: decoder output layer {l} where output layer set \
+                                 {tols} names layer {want}"
+                            ))));
+                        }
                     }
                 }
             }
-        }
-        frames
-            .into_iter()
-            .zip(layers)
-            .map(|((vf, (layout, ispe)), layer_id)| {
-                // A layer's own picture tags its layer when the codec
-                // says so; otherwise the emission order (increasing
-                // nuh_layer_id) is the oinf output-layer order.
-                let layer_id = vf
-                    .layer()
-                    .map(|l| l.layer_id.min(u8::MAX as u16) as u8)
-                    .unwrap_or(layer_id);
-                Ok(LayerFrame {
-                    layer_id,
-                    frame: frame_from_planes(vf, layout, ispe, id)?,
+            frames
+                .into_iter()
+                .zip(&layers)
+                .map(|((vf, (layout, ispe)), layer_id)| {
+                    // A layer's own picture tags its layer when the codec
+                    // says so; otherwise the emission order (increasing
+                    // nuh_layer_id) is the oinf output-layer order.
+                    let layer_id = vf
+                        .layer()
+                        .map(|l| l.layer_id.min(u8::MAX as u16) as u8)
+                        .unwrap_or(*layer_id);
+                    Ok(LayerFrame {
+                        layer_id,
+                        frame: frame_from_planes(vf, layout, ispe, id).map_err(Attempt::Next)?,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 }
 
@@ -1828,6 +2092,9 @@ struct Session<'a, 'r, D> {
     root_layers: Vec<LayerFrame>,
     /// The pictures tile items are cut from, by `tbas` item id.
     tile_bases: HashMap<u32, std::sync::Arc<HeifFrame>>,
+    /// The codec implementation the image's first coded item decoded
+    /// through, tried first for the rest.
+    memo: ImplMemo,
 }
 
 /// Count the coded items `node` reaches through `dimg` inputs and
@@ -1979,7 +2246,11 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
         let f = if node.depth_in_chain == 0 && is_multi_output_layered(node) {
             // The root item yields every output layer; the first is the
             // item's image, the rest ride along.
-            let mut frames = self.decoder.decode_coded_layers(self.file, node)?;
+            let mut frames = self.decoder.prepare(self.file, node)?.execute(
+                &self.decoder,
+                true,
+                Some(&self.memo),
+            )?;
             let first = frames.remove(0);
             for l in frames.iter_mut() {
                 let out =
@@ -1989,7 +2260,8 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
             self.root_layers = frames;
             first.frame
         } else {
-            self.decoder.decode_coded(self.file, node)?
+            self.decoder
+                .decode_coded_with(self.file, node, Some(&self.memo))?
         };
         if left > 0 {
             self.cache.insert(id, f.clone());
@@ -2462,7 +2734,10 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
         if workers == 1 {
             // One job at a time: the whole budget is the codec's.
             for (i, job) in jobs {
-                let f = job.execute(&self.decoder, true)?.swap_remove(0).frame;
+                let f = job
+                    .execute(&self.decoder, true, Some(&self.memo))?
+                    .swap_remove(0)
+                    .frame;
                 canvas.place(i, &f)?;
             }
             return Ok(());
@@ -2470,6 +2745,7 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
         let queue = Mutex::new(jobs.into_iter());
         let abort = AtomicBool::new(false);
         let decoder = self.decoder;
+        let memo = &self.memo;
         let turner = canvas.turner();
         let (tx, rx) = mpsc::sync_channel::<(usize, Result<crate::compose::CanvasTile>)>(workers);
         std::thread::scope(|scope| -> Result<()> {
@@ -2489,7 +2765,7 @@ impl<D: AsRef<[u8]>> Session<'_, '_, D> {
                         // orientation, so the placement on the
                         // collecting thread stays a copy of rows.
                         let r = job
-                            .execute(&decoder, false)
+                            .execute(&decoder, false, Some(memo))
                             .map(|mut f| turner.turn(f.swap_remove(0).frame));
                         if tx.send((i, r)).is_err() {
                             break;
@@ -2618,6 +2894,7 @@ pub fn decode_item<D: AsRef<[u8]>>(
         decodes: 0,
         root_layers: Vec::new(),
         tile_bases: HashMap::new(),
+        memo: ImplMemo::default(),
     };
     let frame = session.output(&node)?;
     let depth = match &node.depth {
@@ -2907,6 +3184,7 @@ where
         decodes: 0,
         root_layers: Vec::new(),
         tile_bases: HashMap::new(),
+        memo: ImplMemo::default(),
     };
     let mut format = None;
     // The size and layout every tile of the grid shall have: the first

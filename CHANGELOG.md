@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `ItemDecoder::with_registry` no longer takes the first implementation
+  registered for a codec. Every implementation with a decoder factory
+  whose size limits take the item is a candidate, in the registry's
+  preference order (increasing capability priority, registration order
+  on ties). One that refuses at construction, or fails before it has
+  produced a picture of the item (payload rejected, decode error, no
+  picture, not the item's layers or layout), hands the item over to the
+  next, from the start; one that fails after a picture is kept and its
+  error stands. A hardware bridge that declines a still's parameter
+  sets therefore no longer fails an item the software decoder takes.
+- When every implementation fails, the error is that of the
+  least-preferred software implementation (of the least-preferred
+  implementation when none is software), so the verdict on a file does
+  not depend on the hardware bridges present.
+- Within one image the implementation that decoded the first coded
+  item is tried first for the following ones (a grid asks a declining
+  bridge once, not once per tile); each item still falls back on its
+  own. The success path decodes every item once, as before.
+- The bitstream colour description of a coded item is asked of the
+  first implementation, in the same order, that describes the stream.
+
+### Added
+
+- `ItemDecoder::without_hardware` / `hardware_excluded`: skip the
+  registry's hardware-accelerated implementations.
+
 ## [0.0.16](https://github.com/OxideAV/oxideav-heif/compare/v0.0.15...v0.0.16) - 2026-12-13
 
 ### Other

@@ -22,8 +22,8 @@ use crate::api::{
 };
 use crate::compose::{apply_clap, attach_alpha_owned};
 use crate::decode::{
-    DecodedImage, ItemDecoder, StreamShape, ToneMapOutput, adopt_stream_params, decode_item,
-    frame_from_planes,
+    Attempt, DecodedImage, ItemDecoder, StreamShape, ToneMapOutput, adopt_stream_params,
+    decode_item, frame_from_planes,
 };
 use crate::derived::build_graph;
 use crate::encode::{
@@ -507,32 +507,54 @@ fn decode_samples<D: AsRef<[u8]>>(
     let (w, h) = (entry.width as u32, entry.height as u32);
     opts.check_dims(w, h)?;
     let params = track_params(entry, layout)?;
-    let mut dec = item_decoder(opts).instantiate(&params)?;
     let time_base = TimeBase::new(1, track.timescale.max(1) as i64);
-    let mut out: Vec<HeifFrame> = Vec::with_capacity(track.samples.len());
-    let mut shape: StreamShape = (layout, Some((w, h)));
-    let mut drain = |dec: &mut Box<dyn oxideav_core::Decoder>, out: &mut Vec<HeifFrame>| {
-        drain_track(dec.as_mut(), &mut shape, opts, track.track_id, out)
-    };
-    for (i, s) in track.samples.iter().enumerate() {
-        let data = sample_bytes(file, s)?.to_vec();
-        let pkt = Packet::new(0, time_base, data)
-            .with_pts(s.pts() as i64)
-            .with_keyframe(s.is_sync);
-        dec.send_packet(&pkt).map_err(|e| {
-            HeifError::invalid(format!(
-                "track {} sample {i}: decoder rejected the sample: {e}",
-                track.track_id
-            ))
+    // One implementation decodes the whole track. The candidates are
+    // walked as `ItemDecoder::with_registry` documents: one that fails
+    // before its first picture hands the track over to the next, from
+    // the first sample; after a picture the implementation is kept
+    // and its error stands.
+    let (out, signal) = item_decoder(opts).decode_through(&params, true, None, |mut dec, _| {
+        let mut out: Vec<HeifFrame> = Vec::with_capacity(track.samples.len());
+        let mut shape: StreamShape = (layout, Some((w, h)));
+        let verdict = |out: &[HeifFrame], e: HeifError| {
+            if out.is_empty() {
+                Attempt::Next(e)
+            } else {
+                Attempt::Stop(e)
+            }
+        };
+        for (i, s) in track.samples.iter().enumerate() {
+            let data = sample_bytes(file, s)
+                .map_err(|e| verdict(&out, e))?
+                .to_vec();
+            let pkt = Packet::new(0, time_base, data)
+                .with_pts(s.pts() as i64)
+                .with_keyframe(s.is_sync);
+            dec.send_packet(&pkt).map_err(|e| {
+                verdict(
+                    &out,
+                    HeifError::invalid(format!(
+                        "track {} sample {i}: decoder rejected the sample: {e}",
+                        track.track_id
+                    )),
+                )
+            })?;
+            drain_track(dec.as_mut(), &mut shape, opts, track.track_id, &mut out)
+                .map_err(|e| verdict(&out, e))?;
+        }
+        dec.flush().map_err(|e| {
+            verdict(
+                &out,
+                HeifError::invalid(format!("track {}: flush: {e}", track.track_id)),
+            )
         })?;
-        drain(&mut dec, &mut out)?;
-    }
-    dec.flush()
-        .map_err(|e| HeifError::invalid(format!("track {}: flush: {e}", track.track_id)))?;
-    drain(&mut dec, &mut out)?;
-    // What the bitstream says of its own colour (VUI / sequence
-    // header), for a sample entry without a `colr`.
-    let signal = dec.output_params().map(|p| p.color_signal);
+        drain_track(dec.as_mut(), &mut shape, opts, track.track_id, &mut out)
+            .map_err(|e| verdict(&out, e))?;
+        // What the bitstream says of its own colour (VUI / sequence
+        // header), for a sample entry without a `colr`.
+        let signal = dec.output_params().map(|p| p.color_signal);
+        Ok((out, signal))
+    })?;
     // Durations in composition order.
     let mut by_pts: Vec<(u64, u32)> = track
         .samples
