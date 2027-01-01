@@ -4063,7 +4063,10 @@ fn live_matrix_both_directions() {
     let all = cells();
     let cells: Vec<&Cell> = all
         .iter()
-        .filter(|c| c.producer.binary().is_none_or(have_binary_cached))
+        .filter(|c| match c.producer {
+            Producer::Magick => common::magick_supports(c.ext, true),
+            _ => c.producer.binary().is_none_or(have_binary_cached),
+        })
         .collect();
     let absent: Vec<&str> = [Producer::HeifEnc, Producer::Sips, Producer::Magick]
         .iter()

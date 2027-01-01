@@ -436,8 +436,8 @@ fn writer_authors_a_tmap_the_black_box_tool_tone_maps_identically() {
             assert!(max <= 1.0, "black-box tone maps differ by {max}");
         } else {
             for bin in ["heif-info", "sips", "magick"] {
-                if !common::have_binary(bin) {
-                    eprintln!("SKIP: {bin} not installed");
+                if !common::have_reader(bin, "heic") {
+                    eprintln!("SKIP: {bin} has no HEIC reader");
                     continue;
                 }
                 let args: Vec<String> = match bin {

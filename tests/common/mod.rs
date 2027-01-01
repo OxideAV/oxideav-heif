@@ -196,6 +196,57 @@ pub fn have_binary(bin: &str) -> bool {
     false
 }
 
+/// ImageMagick can be installed without its optional HEIF delegate.
+/// Inspect the mode column only, independently for each direction.
+pub fn magick_format(listing: &str, ext: &str, writing: bool) -> bool {
+    listing.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let Some(format) = fields.next() else {
+            return false;
+        };
+        let format = format.trim_end_matches('*');
+        let matches = match ext {
+            "heif" | "heic" => matches!(format, "HEIF" | "HEIC"),
+            _ => format.eq_ignore_ascii_case(ext),
+        };
+        matches
+            && fields.nth(1).is_some_and(|mode| {
+                if writing {
+                    mode.as_bytes().get(1) == Some(&b'w')
+                } else {
+                    mode.starts_with('r')
+                }
+            })
+    })
+}
+
+pub fn magick_supports(ext: &str, writing: bool) -> bool {
+    static FORMATS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let listing = FORMATS.get_or_init(|| {
+        let out = std::process::Command::new("magick")
+            .args(["-list", "format"])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    });
+    // If discovery itself failed, keep the original binary probe and
+    // let the actual invocation report the problem.
+    match listing {
+        Some(formats) => magick_format(formats, ext, writing),
+        None => have_binary("magick"),
+    }
+}
+
+pub fn have_reader(bin: &str, ext: &str) -> bool {
+    if bin == "magick" {
+        magick_supports(ext, false)
+    } else {
+        have_binary(bin)
+    }
+}
+
 /// A scratch directory unique to this test process.
 pub fn scratch_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("oxideav-heif-{tag}-{}", std::process::id()));

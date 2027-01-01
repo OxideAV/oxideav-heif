@@ -494,8 +494,8 @@ fn third_party_readers_open_our_files() {
         // "Opens the file" — every present reader must render our file
         // without refusing it.
         for (reader, render) in readers {
-            if !have_binary(reader) {
-                eprintln!("SKIP {reader}: not installed");
+            if !common::have_reader(reader, ext) {
+                eprintln!("SKIP {reader}: no {ext} reader");
                 continue;
             }
             let out = dir.join(format!("{name}.{reader}.png"));
@@ -515,7 +515,7 @@ fn third_party_readers_open_our_files() {
         // and the ffmpeg→PNG path colour-manage (apply the CICP
         // primaries / transfer) so they are open-only above; the
         // byte-exact plane cross-check lives in tests/interop.rs.
-        if have_binary("magick") {
+        if common::magick_supports(ext, false) {
             let ppm = dir.join(format!("{name}.ppm"));
             let _ = std::fs::remove_file(&ppm);
             if magick_ppm(&heic, &ppm).is_some() {
@@ -843,7 +843,7 @@ fn overlay_and_collection_files_open_in_third_party_readers() {
         let dec = decode_primary(&f, ItemDecoder::direct()).unwrap();
         let want = to_rgb(&dec.frame, Some(&dec.nclx)).unwrap();
         for (reader, render) in readers {
-            if !have_binary(reader) {
+            if !common::have_reader(reader, ext) {
                 continue;
             }
             let out = dir.join(format!("{name}.{reader}.png"));
@@ -858,7 +858,7 @@ fn overlay_and_collection_files_open_in_third_party_readers() {
                 );
             }
         }
-        if have_binary("magick") {
+        if common::magick_supports(ext, false) {
             let ppm = dir.join(format!("{name}.ppm"));
             let _ = std::fs::remove_file(&ppm);
             if magick_ppm(&heic, &ppm).is_some() {

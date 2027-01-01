@@ -920,8 +920,17 @@ fn render(dir: &Path, r: Reader, file: &Path, tag: &str) -> Result<Option<PathBu
             .args(["-alpha", "off", "-depth", "8"])
             .arg(format!("PNG24:{}", out.display())))
         .map(|_| Some(out)),
+        // The 1,024-tile grid exceeds FFmpeg's default 1,000-stream limit.
         Reader::Ffmpeg => run(Command::new("ffmpeg")
-            .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-max_streams",
+                "1100",
+                "-i",
+            ])
             .arg(file)
             .args(["-frames:v", "1", "-pix_fmt", "rgb24"])
             .arg(&out))
@@ -1465,7 +1474,7 @@ fn round_trip_rows(dir: &Path, readers: &[Reader]) -> Vec<RoundTripRow> {
             let ours = psnr_png(&back, w, h, &src).unwrap();
             let mut cells = Vec::new();
             for &r in readers {
-                let cell = if !have_binary(r.name()) {
+                let cell = if !common::have_reader(r.name(), ext) {
                     "no reader (absent)".to_string()
                 } else {
                     match render(dir, r, &file, &format!("rt_{tag}")) {
@@ -1495,9 +1504,9 @@ fn round_trip_rows(dir: &Path, readers: &[Reader]) -> Vec<RoundTripRow> {
 /// release, far longer in a debug build) run only when
 /// `OXIDEAV_HEIF_MATRIX_12MP=1`; CI prints SKIP for them.
 /// Whether the row's `sips` cell is a render (not a refusal).
-fn sips_opens(row: &[(Reader, RCell)]) -> bool {
+fn grid_rendered(row: &[(Reader, RCell)]) -> bool {
     row.iter()
-        .any(|(r, c)| *r == Reader::Sips && !matches!(c, RCell::Refused(_)))
+        .any(|(r, c)| matches!(r, Reader::Sips | Reader::Ffmpeg) && matches!(c, RCell::Render(..)))
 }
 
 fn twelve_mp() -> bool {
@@ -1529,7 +1538,11 @@ fn conformance_matrix_both_directions() {
     // ── reader direction
     let mut reader_cells: BTreeMap<(usize, Producer), (Cell, String)> = BTreeMap::new();
     for p in producers {
-        let present = have_binary(p.binary());
+        let present = if p == Producer::Magick {
+            common::magick_supports("heic", true)
+        } else {
+            have_binary(p.binary())
+        };
         if !present {
             eprintln!("SKIP: {} absent", p.binary());
         }
@@ -1575,7 +1588,7 @@ fn conformance_matrix_both_directions() {
         let mut row = Vec::new();
         for r in readers {
             let bin = r.name();
-            let cell = if !have_binary(bin) {
+            let cell = if !common::have_reader(bin, ext) {
                 RCell::NoReader
             } else {
                 match render(&dir, r, &path, &tag) {
@@ -1759,17 +1772,20 @@ fn conformance_matrix_both_directions() {
         // `heif-info` refusing the item type is reported, not gated.
         let unimplemented_item = name.contains(" tili ");
         // A 1 024-tile grid has 1 025 items: `heif-info` / `heif-convert`
-        // / `magick` stop at 1 000 `iloc` items and ffmpeg at 1 000
-        // streams (item-count limits the property pool cannot move);
-        // the row is a measurement, gated on `sips` and this crate.
-        let item_count_limit = name.contains("1 024 tiles") && sips_opens(row);
+        // / `magick` stop at 1 000 `iloc` items. Require a successful
+        // independent render before allowing this libheif limit.
+        let item_count_limit = name.contains("1 024 tiles") && grid_rendered(row);
         for (r, c) in row {
             if let RCell::Refused(_) = c {
                 assert!(
                     (*r == Reader::Ffmpeg && size_refused)
                         || (no_third_party_decoder && *r != Reader::HeifInfo)
                         || unimplemented_item
-                        || (item_count_limit && *r != Reader::Sips),
+                        || (item_count_limit
+                            && matches!(
+                                r,
+                                Reader::HeifInfo | Reader::HeifConvert | Reader::Magick
+                            )),
                     "{name}: {} {}",
                     r.name(),
                     c.md()

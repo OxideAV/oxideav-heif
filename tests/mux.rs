@@ -406,21 +406,7 @@ fn sequence_file_carries_stco_and_opens_in_third_party_readers() {
         ("ffprobe", vec!["-v", "error", p]),
         ("/usr/bin/sips", vec!["-g", "pixelWidth", p]),
     ] {
-        if bin == "magick"
-            && let Ok(formats) = std::process::Command::new(bin)
-                .args(["-list", "format"])
-                .output()
-            && formats.status.success()
-            && !String::from_utf8_lossy(&formats.stdout)
-                .lines()
-                .any(|line| {
-                    let mut fields = line.split_whitespace();
-                    fields
-                        .next()
-                        .is_some_and(|name| matches!(name.trim_end_matches('*'), "HEIC" | "HEIF"))
-                        && fields.any(|field| field.starts_with('r'))
-                })
-        {
+        if bin == "magick" && !common::magick_supports("heic", false) {
             eprintln!("SKIP magick: this installation has no HEIF reader");
             continue;
         }
@@ -1208,4 +1194,15 @@ fn fractional_sequence_uses_dts_gaps_and_rescales_the_final_packet() {
         }
     }
     assert_eq!(durations, [1001, 2002, 1001]);
+}
+
+#[test]
+fn magick_modes_distinguish_heic_avif_and_read_only_builds() {
+    let listing = " HEIC* HEIC r-- HEIF image\n AVIF HEIC -w+ AV1 image\n PNG* PNG rw- raster";
+    assert!(common::magick_format(listing, "heic", false));
+    assert!(!common::magick_format(listing, "heic", true));
+    assert!(!common::magick_format(listing, "avif", false));
+    assert!(common::magick_format(listing, "avif", true));
+    assert!(!common::magick_format("PNG* PNG rw- raster", "heic", false));
+    assert!(common::magick_format("HEIF HEIC rw+ image", "heic", true));
 }
