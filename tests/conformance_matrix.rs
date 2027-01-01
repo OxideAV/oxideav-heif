@@ -1444,6 +1444,43 @@ fn round_trip_encode(dir: &Path, w: u32, h: u32, src: &[u16], ext: &str, tag: &s
 /// One round-trip row: `(label, bytes, our PSNR, per-reader cell)`.
 type RoundTripRow = (String, u64, f64, Vec<(Reader, String)>);
 
+/// Compare 4:2:0 encodes with the same nearest-neighbour chroma sampling
+/// and final rounding as `to_rgb`. FFmpeg assembles tiled HEIF inputs in
+/// a complex filter graph, which prevents applying a normal `-vf` to
+/// the assembled picture. Y4M retains the native planes and range for
+/// an independent conversion pass.
+fn render_round_trip(
+    dir: &Path,
+    r: Reader,
+    file: &Path,
+    tag: &str,
+) -> Result<Option<PathBuf>, String> {
+    if r != Reader::Ffmpeg {
+        return render(dir, r, file, tag);
+    }
+    let planes = dir.join(format!("{tag}.y4m"));
+    let out = dir.join(format!("{tag}_ffmpeg.png"));
+    run(Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-strict", "-1", "-f", "yuv4mpegpipe"])
+        .arg(&planes))?;
+    let rendered = run(Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
+        .arg(&planes)
+        .args([
+            "-vf",
+            "scale=flags=neighbor+accurate_rnd+full_chroma_int",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+        ])
+        .arg(&out));
+    let _ = std::fs::remove_file(planes);
+    rendered.map(|_| Some(out))
+}
+
 fn round_trip_rows(dir: &Path, readers: &[Reader]) -> Vec<RoundTripRow> {
     let mut rows = Vec::new();
     let mut sizes = vec![(96u32, 80u32, "96×80")];
@@ -1477,7 +1514,7 @@ fn round_trip_rows(dir: &Path, readers: &[Reader]) -> Vec<RoundTripRow> {
                 let cell = if !common::have_reader(r.name(), ext) {
                     "no reader (absent)".to_string()
                 } else {
-                    match render(dir, r, &file, &format!("rt_{tag}")) {
+                    match render_round_trip(dir, r, &file, &format!("rt_{tag}")) {
                         Ok(None) => "opens".into(),
                         Ok(Some(png)) => match psnr_png(&png, w, h, &src) {
                             Some(p) => format!("{p:.2} dB"),
