@@ -143,6 +143,14 @@ fn vvc_items_decode_through_every_path_byte_identical() {
     }
 }
 
+// Match oxideav-h266's scalar oracle. FFmpeg 8.1.2 produced different
+// 8-bit VVC pixels depending on CPU dispatch on the same machine.
+fn vvc_reference() -> std::process::Command {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-cpuflags", "0"]);
+    cmd
+}
+
 #[test]
 fn vvc_items_match_a_black_box_decoder() {
     if !common::have_binary("ffmpeg") {
@@ -158,7 +166,7 @@ fn vvc_items_match_a_black_box_decoder() {
         let es = dir.join(format!("{name}.266"));
         let raw = dir.join(format!("{name}.yuv"));
         std::fs::write(&es, &annex_b).unwrap();
-        let st = std::process::Command::new("ffmpeg")
+        let st = vvc_reference()
             .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
             .arg(&es)
             .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
@@ -172,7 +180,7 @@ fn vvc_items_match_a_black_box_decoder() {
         let heif = dir.join(format!("{name}.heif"));
         let raw2 = dir.join(format!("{name}.heif.yuv"));
         std::fs::write(&heif, &bytes).unwrap();
-        let out = std::process::Command::new("ffmpeg")
+        let out = vvc_reference()
             .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
             .arg(&heif)
             .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
@@ -280,7 +288,7 @@ fn ffmpeg_item(f: &HeifFile, item_id: u32, tag: &str) -> Option<Vec<u8>> {
     let es = dir.join("au.266");
     let raw = dir.join("au.yuv");
     std::fs::write(&es, &au).unwrap();
-    let st = std::process::Command::new("ffmpeg")
+    let st = vvc_reference()
         .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
         .arg(&es)
         .args(["-f", "rawvideo", "-pix_fmt", pix_fmt])
