@@ -1500,15 +1500,47 @@ fn round_trip_rows(dir: &Path, readers: &[Reader]) -> Vec<RoundTripRow> {
     rows
 }
 
+// ImageMagick may be the only HEIF reader installed on Windows.
+// Accept its specific libheif item limit in that case. If an independent
+// reader is present, keep requiring it to render the grid.
+fn grid_limit(row: &[(Reader, RCell)], reader: Reader, reason: &str) -> bool {
+    let mut independent = false;
+    for (r, c) in row {
+        if matches!(r, Reader::Sips | Reader::Ffmpeg) && !matches!(c, RCell::NoReader) {
+            independent = true;
+            if matches!(c, RCell::Render(..)) {
+                return matches!(
+                    reader,
+                    Reader::HeifInfo | Reader::HeifConvert | Reader::Magick
+                );
+            }
+        }
+    }
+    !independent
+        && reader == Reader::Magick
+        && reason.contains("Security limit exceeded: iloc box contains 1025")
+}
+
+#[test]
+fn grid_limit_requires_specific_diagnostic_without_an_independent_reader() {
+    let limit = "magick: Memory allocation error: Security limit exceeded: iloc box contains 1025";
+    let absent = [
+        (Reader::Ffmpeg, RCell::NoReader),
+        (Reader::Sips, RCell::NoReader),
+    ];
+    assert!(grid_limit(&absent, Reader::Magick, limit));
+    assert!(!grid_limit(&absent, Reader::Magick, "Invalid grid"));
+    assert!(!grid_limit(&absent, Reader::Ffmpeg, limit));
+    let failed = [(Reader::Ffmpeg, RCell::Refused("Invalid grid".into()))];
+    assert!(!grid_limit(&failed, Reader::Magick, limit));
+    let rendered = [(Reader::Ffmpeg, RCell::Render(0., 0., String::new()))];
+    assert!(grid_limit(&rendered, Reader::HeifConvert, "too many items"));
+    assert!(!grid_limit(&rendered, Reader::Sips, "invalid"));
+}
+
 /// The 12 MP rows (a 4032×3024 encode per codec, ~90 s for AV1 in
 /// release, far longer in a debug build) run only when
 /// `OXIDEAV_HEIF_MATRIX_12MP=1`; CI prints SKIP for them.
-/// Whether the row's `sips` cell is a render (not a refusal).
-fn grid_rendered(row: &[(Reader, RCell)]) -> bool {
-    row.iter()
-        .any(|(r, c)| matches!(r, Reader::Sips | Reader::Ffmpeg) && matches!(c, RCell::Render(..)))
-}
-
 fn twelve_mp() -> bool {
     std::env::var("OXIDEAV_HEIF_MATRIX_12MP")
         .map(|v| v == "1")
@@ -1771,21 +1803,13 @@ fn conformance_matrix_both_directions() {
         // thumbnail instead): those rows are measurements too, and
         // `heif-info` refusing the item type is reported, not gated.
         let unimplemented_item = name.contains(" tili ");
-        // A 1 024-tile grid has 1 025 items: `heif-info` / `heif-convert`
-        // / `magick` stop at 1 000 `iloc` items. Require a successful
-        // independent render before allowing this libheif limit.
-        let item_count_limit = name.contains("1 024 tiles") && grid_rendered(row);
         for (r, c) in row {
-            if let RCell::Refused(_) = c {
+            if let RCell::Refused(reason) = c {
                 assert!(
                     (*r == Reader::Ffmpeg && size_refused)
                         || (no_third_party_decoder && *r != Reader::HeifInfo)
                         || unimplemented_item
-                        || (item_count_limit
-                            && matches!(
-                                r,
-                                Reader::HeifInfo | Reader::HeifConvert | Reader::Magick
-                            )),
+                        || (name.contains("1 024 tiles") && grid_limit(row, *r, reason)),
                     "{name}: {} {}",
                     r.name(),
                     c.md()
